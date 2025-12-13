@@ -16,21 +16,27 @@ chmod 600 ~/.ssh/deploy_key
 # ssh-keyscan -H your-server.com >> ~/.ssh/known_hosts
 
 # SSH into server and deploy
-ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no user@your-server.com << EOF
+ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no nate@your-server.com << EOF
   echo "Connected to server"
-  
+
   # Navigate to your app directory
-  cd /path/to/your/app
-  
+  cd /home/nate/code/prod/pattern
+
   # Pull latest changes
   git pull origin main
-  
-  # Install/update dependencies (if using pip)
-  # pip install -r requirements.txt
-  
-  # Restart your application (adjust based on your setup)
+
+  # Activate virtual environment (if using one)
+  # source venv/bin/activate
+
+  # Reinstall dependencies to ensure new libraries are installed
+  pip install --upgrade -r requirements.txt
+
+  # Restart your application (if using systemd)
   # sudo systemctl restart your-app-service
-  
+
+  # Or run the script directly (uncomment if needed)
+  # python motif_pattern_recognition.py &
+
   echo "Deployment completed successfully"
 EOF
 
