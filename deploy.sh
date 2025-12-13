@@ -20,8 +20,10 @@ cd /home/nate/code/prod/pattern
 echo "Capturing current git state..."
 OLD_HEAD=$(git rev-parse HEAD 2>/dev/null || echo "")
 
-# Pull latest changes
-echo "Pulling latest changes from GitHub..."
+# Clean and pull latest changes
+echo "Cleaning local changes and pulling latest changes from GitHub..."
+git clean -fd  # Remove untracked files
+git reset --hard HEAD  # Reset any local changes
 git pull origin main
 
 # Get new HEAD after pull
