@@ -37,6 +37,9 @@ ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no nate@your-server.com << EOF
   # Or run the script directly (uncomment if needed)
   # python motif_pattern_recognition.py &
 
+  # Send deployment notification email
+  python send_deployment_email.py
+
   echo "Deployment completed successfully"
 EOF
 
