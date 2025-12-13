@@ -1,52 +1,51 @@
 #!/bin/bash
 
-# Deploy script for GitHub Actions
-# This script assumes you have SSH_PRIVATE secret set up in GitHub Actions
+# Deploy script for GitHub Actions - runs on the server
 
-set -e  # Exit on any error
+echo "Starting deployment process..."
 
-echo "Starting deployment..."
+# Check if the app directory exists
+if [ ! -d "/home/nate/code/prod/pattern" ]; then
+  echo "Directory does not exist, cloning repository..."
+  git clone git@github.com:nsuderman/PatterHunter.git /home/nate/code/prod/pattern
+else
+  echo "Directory exists, proceeding with update..."
+fi
 
-# Set up SSH key
-mkdir -p ~/.ssh
-echo "$SSH_PRIVATE" > ~/.ssh/deploy_key
-chmod 600 ~/.ssh/deploy_key
+# Navigate to your app directory
+echo "Navigating to app directory..."
+cd /home/nate/code/prod/pattern
 
-# Add server's host key to known_hosts (replace with your server's IP/domain)
-# ssh-keyscan -H your-server.com >> ~/.ssh/known_hosts
+# Get current HEAD before pull
+echo "Capturing current git state..."
+OLD_HEAD=$(git rev-parse HEAD 2>/dev/null || echo "")
 
-# SSH into server and deploy
-ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no nate@your-server.com << EOF
-  echo "Connected to server"
+# Pull latest changes
+echo "Pulling latest changes from GitHub..."
+git pull origin main
 
-  # Navigate to your app directory
-  cd /home/nate/code/prod/pattern
+# Get new HEAD after pull
+echo "Capturing updated git state..."
+NEW_HEAD=$(git rev-parse HEAD)
 
-  # Get current HEAD before pull
-  OLD_HEAD=$(git rev-parse HEAD)
+# Create virtual environment if it doesn't exist
+if [ ! -d ".venv" ]; then
+  echo "Creating Python 3.10 virtual environment..."
+  python3.10 -m venv .venv
+else
+  echo "Virtual environment already exists..."
+fi
 
-  # Pull latest changes
-  git pull origin main
+# Activate virtual environment
+echo "Activating virtual environment..."
+source .venv/bin/activate
 
-  # Get new HEAD after pull
-  NEW_HEAD=$(git rev-parse HEAD)
+# Install/update dependencies in background
+echo "Installing/updating dependencies in background..."
+pip install --upgrade -r requirements.txt &
 
-  # Activate virtual environment (if using one)
-  # source venv/bin/activate
+# Send deployment notification email
+echo "Sending deployment notification email..."
+python send_deployment_email.py "$OLD_HEAD" "$NEW_HEAD"
 
-  # Reinstall dependencies to ensure new libraries are installed
-  pip install --upgrade -r requirements.txt
-
-  # Restart your application (if using systemd)
-  # sudo systemctl restart your-app-service
-
-  # Or run the script directly (uncomment if needed)
-  # python motif_pattern_recognition.py &
-
-  # Send deployment notification email with commit range
-  python send_deployment_email.py "$OLD_HEAD" "$NEW_HEAD"
-
-  echo "Deployment completed successfully"
-EOF
-
-echo "Deployment finished!"
+echo "Deployment process completed successfully!"
