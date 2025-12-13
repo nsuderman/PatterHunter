@@ -6,3 +6,4 @@ scipy
 sqlalchemy
 ray
 tqdm
+python-dotenv
