@@ -58,3 +58,6 @@ This is a production-grade, GPU-accelerated motif discovery system for stock mar
 On 2,521 stocks: 1.2M filtered subs, 10k+ motifs, top gains +193% (e.g., ASTS↔INSM, FANG↔CVE).
 
 This system delivers quant-grade motif discovery for real trading signals! 🚀
+
+## Test Update
+This is a test update to verify the deployment pipeline.
