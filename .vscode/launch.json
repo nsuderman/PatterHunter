@@ -1,0 +1,32 @@
+{
+    "version": "0.2.0",
+    "configurations": [
+        {
+            "name": "Full Load",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "args": ["--refresh_db"]
+        },
+        {
+            "name": "Quick test (50 stocks)",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "args": ["--stock_limit", "50", "--start_date", "2020-01-01","--refresh_db"]
+        },
+        {
+            "name": "Test Stocks",
+            "type": "debugpy",
+            "request": "launch",
+            "program": "${file}",
+            "console": "integratedTerminal",
+            "python": "${workspaceFolder}/.venv/bin/python",
+            "args": ["--test_symbols", "OUST", "TERN","--no_detrend"]
+        },
+    ]
+}
