@@ -60,4 +60,4 @@ On 2,521 stocks: 1.2M filtered subs, 10k+ motifs, top gains +193% (e.g., ASTS↔
 This system delivers quant-grade motif discovery for real trading signals! 🚀
 
 ## Test Update
-This is a test update to verify the deployment pipeline and email notifications after secrets update.
+This is a test update to verify the deployment pipeline and email notifications after updating GitHub secrets.
