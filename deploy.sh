@@ -22,8 +22,14 @@ ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no nate@your-server.com << EOF
   # Navigate to your app directory
   cd /home/nate/code/prod/pattern
 
+  # Get current HEAD before pull
+  OLD_HEAD=$(git rev-parse HEAD)
+
   # Pull latest changes
   git pull origin main
+
+  # Get new HEAD after pull
+  NEW_HEAD=$(git rev-parse HEAD)
 
   # Activate virtual environment (if using one)
   # source venv/bin/activate
@@ -37,8 +43,8 @@ ssh -i ~/.ssh/deploy_key -o StrictHostKeyChecking=no nate@your-server.com << EOF
   # Or run the script directly (uncomment if needed)
   # python motif_pattern_recognition.py &
 
-  # Send deployment notification email
-  python send_deployment_email.py
+  # Send deployment notification email with commit range
+  python send_deployment_email.py "$OLD_HEAD" "$NEW_HEAD"
 
   echo "Deployment completed successfully"
 EOF
