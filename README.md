@@ -30,22 +30,33 @@ This is a production-grade, GPU-accelerated motif discovery system for stock mar
 - **Precision**: <2% distance difference due to float32 vs float64.
 - **Scale Testing**: Successfully processed 2,521 stocks, finding 10k+ motifs with +193% gains.
 
-## Usage
-1. **Setup**:
-   ```bash
-   python3.10 -m venv .venv
-   source .venv/bin/activate
-   pip install torch pandas numpy psycopg2-binary scipy sqlalchemy ray
-   ```
+## Deployment
+This project uses automated deployment via GitHub Actions. Simply push changes to the `main` branch to trigger deployment.
 
-2. **Configure DB**: Set environment variables for PostgreSQL connection.
+### Deployment Process:
+1. **Push to Main**: Any push to the `main` branch automatically triggers deployment
+2. **GitHub Actions**: Runs automated deployment script that:
+   - Updates code from GitHub
+   - Creates/updates Python virtual environment
+   - Installs all dependencies (PyTorch, CUDA libraries, etc.)
+   - Sends deployment notification email
+3. **Environment**: Deploys to production server with GPU acceleration
+4. **Monitoring**: Check GitHub Actions tab for deployment status and logs
 
-3. **Run**:
-   ```bash
-   python run_real_data.py
-   ```
+### Manual Setup (if needed):
+```bash
+python3.10 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-4. **Adjust Scale**: Change `limit=5000` in `run_real_data.py` for desired stock count.
+### Configuration:
+- Set environment variables in `.env` file
+- Database connection configured via environment variables
+- Ray cluster automatically detected and utilized
+
+### Running:
+The deployment automatically runs the motif pattern recognition script with distributed GPU processing.
 
 ## Files
 - `run_real_data.py`: Main driver with Ray distributed processing.
