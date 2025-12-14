@@ -1,6 +1,6 @@
 torch
 pandas
-numpy
+numpy==1.26.4
 psycopg2-binary
 scipy
 sqlalchemy
