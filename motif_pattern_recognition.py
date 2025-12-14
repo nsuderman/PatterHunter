@@ -33,6 +33,14 @@ import sys
 from dotenv import load_dotenv
 
 warnings.filterwarnings("ignore")
+
+# Check if Ray is running
+try:
+    ray.init()
+    print("Ray initialized successfully")
+except Exception as e:
+    print(f"Ray is not running or failed to initialize: {e}")
+    sys.exit(1)
 logging.getLogger("ray.autoscaler").setLevel(logging.ERROR)
 logging.getLogger("ray").setLevel(logging.ERROR)
 logging.getLogger("ray.worker").setLevel(logging.ERROR)
