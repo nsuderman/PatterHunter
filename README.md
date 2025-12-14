@@ -58,12 +58,7 @@ pip install -r requirements.txt
 ### Running:
 The deployment automatically runs the motif pattern recognition script with distributed GPU processing.
 
-## Files
-- `run_real_data.py`: Main driver with Ray distributed processing.
-- `torch_motif.py`: PyTorch GPU motif search implementation.
-- `motif_utils.py`: Data preprocessing, filtering, and numpy optimizations.
-- `compare_numpy.py`: Verification against NumPy brute-force.
-- `motifs_results_distributed.json`: Output file with discovered motifs.
+
 
 ## Results Example
 On 2,521 stocks: 1.2M filtered subs, 10k+ motifs, top gains +193% (e.g., ASTS↔INSM, FANG↔CVE).
