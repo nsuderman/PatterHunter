@@ -48,6 +48,6 @@ pip install --upgrade -r requirements.txt &
 
 # Send deployment notification email
 echo "Sending deployment notification email..."
-python send_deployment_email.py "$OLD_HEAD" "$NEW_HEAD"
+bash deployment_email.sh "$OLD_HEAD" "$NEW_HEAD"
 
 echo "Deployment process completed successfully!"
