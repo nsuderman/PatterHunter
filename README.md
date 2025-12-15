@@ -39,7 +39,7 @@ This project uses automated deployment via GitHub Actions. Simply push changes t
    - Updates code from GitHub
    - Creates/updates Python virtual environment
    - Installs all dependencies (PyTorch, CUDA libraries, etc.)
-   - Sends deployment notification email
+   - Sends deployment notification email via API (includes commit summary and file changes)
 3. **Environment**: Deploys to production server with GPU acceleration
 4. **Monitoring**: Check GitHub Actions tab for deployment status and logs
 
