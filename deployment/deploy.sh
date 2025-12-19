@@ -48,7 +48,7 @@ pip install --upgrade -r requirements.txt &
 
 # Send deployment notification email
 echo "Sending deployment notification email..."
-chmod +x deployment_email.sh
-bash deployment_email.sh "$OLD_HEAD" "$NEW_HEAD"
+chmod +x deployment/deployment_email.sh
+bash deployment/deployment_email.sh "$OLD_HEAD" "$NEW_HEAD"
 
 echo "Deployment process completed successfully!"

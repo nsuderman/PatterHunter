@@ -32,14 +32,19 @@ import warnings
 import sys
 from dotenv import load_dotenv
 
+from logger.logger import logger
+from utilities.redis_job_tracker import JobTracker
+
 warnings.filterwarnings("ignore")
 
 # Check if Ray is running
 try:
     ray.init()
     print("Ray initialized successfully")
+    logger.info("Ray initialized successfully")
 except Exception as e:
     print(f"Ray is not running or failed to initialize: {e}")
+    logger.error(f"Ray is not running or failed to initialize: {e}")
     sys.exit(1)
 logging.getLogger("ray.autoscaler").setLevel(logging.ERROR)
 logging.getLogger("ray").setLevel(logging.ERROR)
@@ -445,6 +450,8 @@ class MotifEngine:
         self.motif_file = motif_file
         self.process_date = process_date
 
+        self.tracker = JobTracker(None, "motif_pattern_recognition")
+
         # Auto-default motif_file if running a simulation for a specific date
         if self.process_date and not motif_file:
             self.motif_file = "motifs.pkl"
@@ -474,21 +481,47 @@ class MotifEngine:
         pass
 
     def run_scan(self):
-        if self.motif_file:
-            if not os.path.exists(self.motif_file):
-                print(
-                    f"Error: Motif file '{self.motif_file}' not found. Cannot run simulation."
-                )
-                return
-            print(f"Running simulation using motifs from {self.motif_file}...")
-            self.load_motifs(self.motif_file)
-            return self.process_motifs(process_date=self.process_date)
+        self.tracker.start()
+        try:
+            if self.motif_file:
+                if not os.path.exists(self.motif_file):
+                    msg = f"Error: Motif file '{self.motif_file}' not found. Cannot run simulation."
+                    print(msg)
+                    logger.error(msg)
+                    self.tracker.set_phase("Scan", msg)
+                    self.tracker.finish(success=False)
+                    return
 
-        self.init_db()
-        self.ray_status = self.ray_connect()
-        self.symbols = self.get_large_cap_symbols()
-        self.run_distributed_motif_search()
-        return self.process_motifs()
+                print(f"Running simulation using motifs from {self.motif_file}...")
+                logger.info(
+                    f"Running simulation using motifs from {self.motif_file}..."
+                )
+                self.tracker.set_phase(
+                    "Scan", f"Running simulation using motifs from {self.motif_file}..."
+                )
+                self.load_motifs(self.motif_file)
+                results = self.process_motifs(process_date=self.process_date)
+                self.tracker.finish(success=True)
+                return results
+
+            self.tracker.set_phase("1/4", "Initializing DB and Ray")
+            self.init_db()
+            self.ray_status = self.ray_connect()
+
+            self.tracker.set_phase("2/4", "Fetching Symbols and Prices")
+            self.symbols = self.get_large_cap_symbols()
+            self.run_distributed_motif_search()
+
+            self.tracker.set_phase("3/4", "Processing Motifs")
+            results = self.process_motifs()
+
+            self.tracker.set_phase("4/4", "Scan Complete")
+            self.tracker.finish(success=True)
+            return results
+        except Exception as e:
+            logger.error(f"Scan failed: {e}")
+            self.tracker.finish(success=False)
+            raise
 
     # ————————————————————— Utilities —————————————————————
     def ray_connect(self) -> dict:
@@ -515,6 +548,7 @@ class MotifEngine:
                             "__pycache__/",
                             "logs/",
                             "*.log",
+                            "*.log.*",
                             "motifs.pkl",
                         ],
                     },
@@ -549,13 +583,24 @@ class MotifEngine:
             print(
                 f"✓ Confirmed: Using Ray cluster for distributed processing! [{gpu_str}]"
             )
+            logger.info(
+                f"✓ Confirmed: Using Ray cluster for distributed processing! [{gpu_str}]"
+            )
+            self.tracker.set_phase(
+                "Scan",
+                f"✓ Confirmed: Using Ray cluster for distributed processing! [{gpu_str}]",
+            )
             return ray_dict
         except Exception as e:
             print(e)
+            logger.error(str(e))
+            self.tracker.set_phase("1/4", str(e))
             return ray_dict
 
     def init_db(self):
         print("Initializing database tables...")
+        logger.info("Initializing database tables...")
+        self.tracker.set_phase("1/4", "Initializing database tables...")
         with self._engine.begin() as conn:
             conn.execute(
                 text("""
@@ -588,6 +633,8 @@ class MotifEngine:
             """)
             )
         print("Database ready.")
+        logger.info("Database ready.")
+        self.tracker.set_phase("1/4", "Database ready.")
 
     # ————————————————————— Motif Engine —————————————————————
     def find_motifs(
@@ -779,6 +826,8 @@ class MotifEngine:
             return df["symbol"].tolist()
         except Exception as e:
             print(f"Error fetching symbols: {e}")
+            logger.error(f"Error fetching symbols: {e}")
+            self.tracker.set_phase("2/4", f"Error fetching symbols: {e}")
             return []
 
     def run_distributed_motif_search(
@@ -792,8 +841,11 @@ class MotifEngine:
         symbols = [s for s in self.symbols if s != "GOOG"]
 
         print("Fetching prices for all stocks...")
+        logger.info("Fetching prices for all stocks...")
+        self.tracker.set_phase("2/4", "Fetching prices for all stocks")
+        self.tracker.reset_processed()
         prices_dict = {}
-        for sym in tqdm(symbols, desc="Fetching prices"):
+        for sym in self.tracker.get_tqdm(symbols, desc="Fetching prices"):
             try:
                 sql_str = (
                     f"SELECT date, adj_close as close "
@@ -812,13 +864,19 @@ class MotifEngine:
 
         if not prices_dict:
             print("No valid price data found.")
+            logger.info("No valid price data found.")
+            self.tracker.set_phase("2/4", "No valid price data found.")
             return []
 
         print(f"Fetched prices for {len(prices_dict)} stocks")
+        logger.info(f"Fetched prices for {len(prices_dict)} stocks")
+        self.tracker.set_phase("2/4", f"Fetched prices for {len(prices_dict)} stocks")
 
         def stream_all_subsequences(prices_dict):
-            with tqdm(
-                total=len(prices_dict), desc="Stocks → Subs", unit="stock"
+            self.tracker.set_phase("2/4", "Extracting Subsequences")
+            self.tracker.reset_processed()
+            with self.tracker.get_tqdm(
+                total=len(prices_dict), desc="Stocks → Subs"
             ) as pbar:
                 is_cpu = (
                     ray_data is None
@@ -875,6 +933,10 @@ class MotifEngine:
 
         gc.collect()
         print("   Memory cleanup: Freed raw subsequence lists.")
+        logger.info("   Memory cleanup: Freed raw subsequence lists.")
+        self.tracker.set_phase(
+            "Scan", "   Memory cleanup: Freed raw subsequence lists."
+        )
         # --- MEMORY OPTIMIZATION END ---
 
         loader = DataLoader(dataset, batch_size=2048, shuffle=False, num_workers=0)
@@ -895,6 +957,8 @@ class MotifEngine:
         del dataset.meta_tensor
         gc.collect()
         print("   Memory cleanup: Freed driver tensors.")
+        logger.info("   Memory cleanup: Freed driver tensors.")
+        self.tracker.set_phase("2/4", "   Memory cleanup: Freed driver tensors.")
         # --- MEMORY OPTIMIZATION END ---
 
         total = len(dataset.data_np)
@@ -944,6 +1008,13 @@ class MotifEngine:
                 print(
                     f"   Notice: Increased batches to {n_batches} to prevent VRAM OOM (Batch size: {total // n_batches})"
                 )
+                logger.info(
+                    f"   Notice: Increased batches to {n_batches} to prevent VRAM OOM (Batch size: {total // n_batches})"
+                )
+                self.tracker.set_phase(
+                    "Scan",
+                    f"   Notice: Increased batches to {n_batches} to prevent VRAM OOM (Batch size: {total // n_batches})",
+                )
 
         batch_size = (total + n_batches - 1) // n_batches
         batch_ranges = [
@@ -954,6 +1025,8 @@ class MotifEngine:
         # It is now defined inside the 'ray' block below with proper arguments
 
         print(f"Launching motif search ...")
+        logger.info(f"Launching motif search ...")
+        self.tracker.set_phase("2/4", "Launching motif search")
 
         motifs = []
 
@@ -1021,13 +1094,20 @@ class MotifEngine:
         ]
 
         print(f"   Running {len(futures)} batches with live progress & accurate ETA...")
+        logger.info(
+            f"   Running {len(futures)} batches with live progress & accurate ETA..."
+        )
+        self.tracker.set_phase(
+            "2/4",
+            f"Running {len(futures)} GPU batches",
+        )
+        self.tracker.reset_processed()
         all_motifs = []
 
         # THIS IS THE MAGIC — live updates every time a batch finishes
-        with tqdm(
+        with self.tracker.get_tqdm(
             total=len(futures),
             desc="GPU Batches",
-            unit="batch",
             bar_format="{l_bar}{bar} | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
         ) as pbar:
             remaining = len(futures)
@@ -1093,9 +1173,15 @@ class MotifEngine:
         del sub_cache
         gc.collect()
         print("   Memory cleanup: Freed dataset and cache.")
+        logger.info("   Memory cleanup: Freed dataset and cache.")
+        self.tracker.set_phase("2/4", "   Memory cleanup: Freed dataset and cache.")
         # --- MEMORY OPTIMIZATION END ---
 
         print(f"   Found {len(all_motifs):,} high-quality explosive motifs!")
+        logger.info(f"   Found {len(all_motifs):,} high-quality explosive motifs!")
+        self.tracker.set_phase(
+            "Scan", f"   Found {len(all_motifs):,} high-quality explosive motifs!"
+        )
         self.motifs = all_motifs
 
         # Auto-save motifs for later re-processing
@@ -1124,6 +1210,8 @@ class MotifEngine:
             raw_conn.commit()
         except Exception as e:
             print(f"Error in fast_to_sql: {e}")
+            logger.error(f"Error in fast_to_sql: {e}")
+            self.tracker.set_phase("3/4", f"Error in fast_to_sql: {e}")
             raw_conn.rollback()
             raise
         finally:
@@ -1133,18 +1221,30 @@ class MotifEngine:
         """Saves the current motifs list to a pickle file."""
         if not self.motifs:
             print("No motifs to save.")
+            logger.info("No motifs to save.")
+            self.tracker.set_phase("3/4", "No motifs to save.")
             return
         print(f"Saving {len(self.motifs):,} motifs to {filepath}...")
+        logger.info(f"Saving {len(self.motifs):,} motifs to {filepath}...")
+        self.tracker.set_phase(
+            "Scan", f"Saving {len(self.motifs):,} motifs to {filepath}..."
+        )
         with open(filepath, "wb") as f:
             pickle.dump(self.motifs, f)
         print("Saved.")
+        logger.info("Saved.")
+        self.tracker.set_phase("3/4", "Saved.")
 
     def load_motifs(self, filepath: str):
         """Loads motifs from a pickle file."""
         print(f"Loading motifs from {filepath}...")
+        logger.info(f"Loading motifs from {filepath}...")
+        self.tracker.set_phase("3/4", f"Loading motifs from {filepath}...")
         with open(filepath, "rb") as f:
             self.motifs = pickle.load(f)
         print(f"Loaded {len(self.motifs):,} motifs.")
+        logger.info(f"Loaded {len(self.motifs):,} motifs.")
+        self.tracker.set_phase("3/4", f"Loaded {len(self.motifs):,} motifs.")
 
     def process_motifs(
         self,
@@ -1153,6 +1253,8 @@ class MotifEngine:
     ):
         if not self.motifs:
             print("No motifs found.")
+            logger.info("No motifs found.")
+            self.tracker.set_phase("3/4", "No motifs found.")
             return
 
         # If a specific date is passed, we assume this is a re-run/simulation.
@@ -1162,7 +1264,15 @@ class MotifEngine:
         save_historical = not is_simulation
 
         print(f"Processing {len(self.motifs):,} raw matches...")
+        logger.info(f"Processing {len(self.motifs):,} raw matches...")
+        self.tracker.set_phase(
+            "Scan", f"Processing {len(self.motifs):,} raw matches..."
+        )
         print("   Converting to DataFrame for vectorized processing...")
+        logger.info("   Converting to DataFrame for vectorized processing...")
+        self.tracker.set_phase(
+            "Scan", "   Converting to DataFrame for vectorized processing..."
+        )
 
         # Optimize memory: Convert to DF and delete list immediately
         df = pd.DataFrame(self.motifs)
@@ -1175,9 +1285,15 @@ class MotifEngine:
             df.rename(columns={"distance": "dtw_distance"}, inplace=True)
 
         print("   Calculating dates and filters...")
+        logger.info("   Calculating dates and filters...")
+        self.tracker.set_phase("3/4", "   Calculating dates and filters...")
         if process_date:
             today = pd.Timestamp(process_date)
             print(f"   Using process_date: {today.date()} (Simulation Mode)")
+            logger.info(f"   Using process_date: {today.date()} (Simulation Mode)")
+            self.tracker.set_phase(
+                "Scan", f"   Using process_date: {today.date()} (Simulation Mode)"
+            )
         else:
             today = pd.Timestamp(dt.now().date())
 
@@ -1275,14 +1391,26 @@ class MotifEngine:
         # Always refresh explosive_motifs on full scan
         if save_historical:
             print(f"   Deduplicated records saved to database: {len(df_save)}")
+            logger.info(f"   Deduplicated records saved to database: {len(df_save)}")
+            self.tracker.set_phase(
+                "Scan", f"   Deduplicated records saved to database: {len(df_save)}"
+            )
             self.fast_to_sql(df_save, "explosive_motifs")
         else:
             print("   Skipping save to explosive_motifs (save_historical=False).")
+            logger.info("   Skipping save to explosive_motifs (save_historical=False).")
+            self.tracker.set_phase(
+                "Scan", "   Skipping save to explosive_motifs (save_historical=False)."
+            )
 
         # --- MEMORY OPTIMIZATION START ---
         del df_save
         gc.collect()
         print("   Memory cleanup: Freed historical DataFrames.")
+        logger.info("   Memory cleanup: Freed historical DataFrames.")
+        self.tracker.set_phase(
+            "Scan", "   Memory cleanup: Freed historical DataFrames."
+        )
         # --- MEMORY OPTIMIZATION END ---
 
         # Query live breakouts using the database function
@@ -1296,8 +1424,16 @@ class MotifEngine:
 
         if not df_live.empty:
             print("\n" + "╔" + "═" * 80 + "╗")
+            logger.info("\n" + "╔" + "═" * 80 + "╗")
+            self.tracker.set_phase("3/4", "\n" + "╔" + "═" * 80 + "╗")
             print("    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY")
+            logger.info("    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY")
+            self.tracker.set_phase(
+                "Scan", "    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY"
+            )
             print("╚" + "═" * 80 + "╝")
+            logger.info("╚" + "═" * 80 + "╝")
+            self.tracker.set_phase("3/4", "╚" + "═" * 80 + "╝")
             for _, row in df_live.sort_values(
                 "match_count", ascending=False
             ).iterrows():
@@ -1308,8 +1444,12 @@ class MotifEngine:
                     f"| ended {row.days_since_pattern_end} days ago"
                 )
             print("═" * 82)
+            logger.info("═" * 82)
+            self.tracker.set_phase("3/4", "═" * 82)
         else:
             print("   No live explosive breakouts today.")
+            logger.info("   No live explosive breakouts today.")
+            self.tracker.set_phase("3/4", "   No live explosive breakouts today.")
 
         # --- MEMORY OPTIMIZATION START ---
         # We have extracted everything we need.
@@ -1317,6 +1457,8 @@ class MotifEngine:
         del df
         gc.collect()
         print("   Memory cleanup: Freed raw DataFrame.")
+        logger.info("   Memory cleanup: Freed raw DataFrame.")
+        self.tracker.set_phase("3/4", "   Memory cleanup: Freed raw DataFrame.")
         # --- MEMORY OPTIMIZATION END ---
 
 

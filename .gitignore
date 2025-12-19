@@ -2,3 +2,6 @@
 .env
 .venv
 *.pkl
+logger/logs/
+*.log
+*.log.*
