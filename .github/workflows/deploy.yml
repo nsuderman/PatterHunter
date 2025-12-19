@@ -18,4 +18,6 @@ jobs:
           port: ${{ secrets.SSH_PORT }}  # Optional, defaults to 22
           debug: true
           script: |
-            /home/nate/code/prod/pattern/deployment/deploy.sh
+            cd /home/nate/code/prod/pattern
+            git pull origin main
+            bash deployment/deploy.sh
