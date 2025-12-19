@@ -23,4 +23,5 @@ nvidia-ml-py
 nvidia-nccl-cu12
 nvidia-nvjitlink-cu12
 nvidia-nvshmem-cu12
-nvidia-nvtx-cu12redis
+nvidia-nvtx-cu12
+redis
