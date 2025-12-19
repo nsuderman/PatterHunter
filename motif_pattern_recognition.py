@@ -31,6 +31,7 @@ from torch.utils.data import Dataset, DataLoader
 import warnings
 import sys
 from dotenv import load_dotenv
+import pytz
 
 from logger.logger import logger
 from utilities.redis_job_tracker import JobTracker
@@ -617,10 +618,10 @@ class MotifEngine:
                     start_date_b DATE NOT NULL,
                     end_date_b DATE NOT NULL,
                     dtw_distance FLOAT NOT NULL,
-                     future_30d_gain_a FLOAT NOT NULL,
-                     future_30d_gain_b FLOAT NOT NULL,
-                     discovered_at TIMESTAMPTZ DEFAULT NOW(),
-                     pattern_a_id TEXT,
+                      future_30d_gain_a FLOAT NOT NULL,
+                      future_30d_gain_b FLOAT NOT NULL,
+                      discovered_at TIMESTAMP,
+                      pattern_a_id TEXT,
                      pattern_b_id TEXT,
                      CONSTRAINT unique_pair UNIQUE(symbol_a, start_date_a, symbol_b, start_date_b)
                 );
@@ -1327,6 +1328,10 @@ class MotifEngine:
         # Any pair that forms a valid motif (either purely historical or live-historical)
         mask_save = cond_hist | cond_live_a | cond_live_b
         df_save = df[mask_save].copy()
+
+        # Add discovered_at in CST
+        cst = pytz.timezone("US/Central")
+        df_save["discovered_at"] = dt.now(cst).strftime("%Y-%m-%d %H:%M:%S")
 
         # Rename columns to match table schema
         df_save.rename(
