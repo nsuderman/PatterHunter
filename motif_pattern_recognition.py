@@ -1425,15 +1425,12 @@ class MotifEngine:
 
         if not df_live.empty:
             print("\n" + "╔" + "═" * 80 + "╗")
-            logger.info("\n" + "╔" + "═" * 80 + "╗")
             self.tracker.set_phase("3/4", "\n" + "╔" + "═" * 80 + "╗")
             print("    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY")
-            logger.info("    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY")
             self.tracker.set_phase(
                 "Scan", "    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY"
             )
             print("╚" + "═" * 80 + "╝")
-            logger.info("╚" + "═" * 80 + "╝")
             self.tracker.set_phase("3/4", "╚" + "═" * 80 + "╝")
             for _, row in df_live.sort_values(
                 "match_count", ascending=False
@@ -1445,7 +1442,6 @@ class MotifEngine:
                     f"| ended {row.days_since_pattern_end} days ago"
                 )
             print("═" * 82)
-            logger.info("═" * 82)
             self.tracker.set_phase("3/4", "═" * 82)
         else:
             print("   No live explosive breakouts today.")
