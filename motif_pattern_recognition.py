@@ -599,15 +599,13 @@ class MotifEngine:
             return ray_dict
 
     def init_db(self):
-        print("Initializing database tables...")
-        logger.info("Initializing database tables...")
-        self.tracker.set_phase("1/4", "Initializing database tables...")
+        print("Ensuring database tables exist...")
+        logger.info("Ensuring database tables exist...")
+        self.tracker.set_phase("1/4", "Ensuring database tables exist...")
         with self._engine.begin() as conn:
             conn.execute(
                 text("""
-                DROP TABLE IF EXISTS explosive_motifs CASCADE;
-
-                CREATE TABLE explosive_motifs (
+                CREATE TABLE IF NOT EXISTS explosive_motifs (
                     id BIGSERIAL PRIMARY KEY,
                     symbol_a TEXT NOT NULL,
                     window_a_days INTEGER NOT NULL,
@@ -626,10 +624,10 @@ class MotifEngine:
                      CONSTRAINT unique_pair UNIQUE(symbol_a, start_date_a, symbol_b, start_date_b)
                 );
 
-                CREATE INDEX idx_explosive_motifs_end_date_a_gain_b
+                CREATE INDEX IF NOT EXISTS idx_explosive_motifs_end_date_a_gain_b
                 ON explosive_motifs (end_date_a, future_30d_gain_b);
 
-                CREATE INDEX idx_explosive_motifs_end_date_b_gain_a
+                CREATE INDEX IF NOT EXISTS idx_explosive_motifs_end_date_b_gain_a
                 ON explosive_motifs (end_date_b, future_30d_gain_a);
             """)
             )
@@ -1401,6 +1399,12 @@ class MotifEngine:
             self.tracker.set_phase(
                 "Scan", f"   Deduplicated records saved to database: {len(df_save)}"
             )
+
+            # Atomic refresh: Truncate and reload in a single transaction
+            with self._engine.begin() as conn:
+                conn.execute(text("TRUNCATE TABLE explosive_motifs"))
+                print("   Table truncated for atomic refresh.")
+
             self.fast_to_sql(df_save, "explosive_motifs")
         else:
             print("   Skipping save to explosive_motifs (save_historical=False).")
