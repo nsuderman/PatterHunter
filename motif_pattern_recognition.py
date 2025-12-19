@@ -844,6 +844,7 @@ class MotifEngine:
         logger.info("Fetching prices for all stocks...")
         self.tracker.set_phase("2/4", "Fetching prices for all stocks")
         self.tracker.reset_processed()
+        self.tracker.set_total_records(len(symbols))
         prices_dict = {}
         for sym in self.tracker.get_tqdm(symbols, desc="Fetching prices"):
             try:
