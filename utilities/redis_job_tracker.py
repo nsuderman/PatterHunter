@@ -15,14 +15,32 @@ class JobTracker:
 
     def __init__(self, redis_client: Optional[redis.Redis], job_name: str):
         if redis_client is None:
-            # Create Redis client with hardcoded settings
-            self.r = redis.Redis(host="162.236.68.89", port=6380, decode_responses=True)
+            # Create Redis client with hardcoded settings and 10-second timeout
+            self.r = redis.Redis(
+                host="162.236.68.89",
+                port=6380,
+                decode_responses=True,
+                socket_timeout=10,
+            )
         else:
             self.r = redis_client
 
         self.job_name = job_name
         self.current_key = f"{job_name}:current"
         self.last_key = f"{job_name}:last"
+
+        # Ping Redis to check connection
+        try:
+            self.r.ping()
+        except Exception as e:
+            error_msg = f"Redis ping failed: {e}"
+            print(error_msg)
+            # Import logger here to avoid circular import
+            from logger.logger import logger
+            import sys
+
+            logger.error(error_msg)
+            sys.exit(1)
 
         # Initialize current run if not exists
         if not self.r.exists(self.current_key):
