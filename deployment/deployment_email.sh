@@ -10,8 +10,8 @@ else
 fi
 
 # Check if admin credentials are set
-if [ -z "$ADMIN_USER" ] || [ -z "$ADMIN_PASSWORD" ]; then
-    echo "Error: ADMIN_USER and ADMIN_PASSWORD must be set in .env"
+if [ -z "$ADMIN_USER" ] || [ -z "$ADMIN_PASSWORD" ] || [ -z "$API_KEY" ]; then
+    echo "Error: ADMIN_USER, ADMIN_PASSWORD, and API_KEY must be set in .env"
     exit 1
 fi
 
@@ -136,6 +136,7 @@ send_email() {
 
     local response=$(curl -s -X POST "$API_BASE/api/v1/admin/send-email" \
         -H "Authorization: Bearer $token" \
+        -H "X-API-KEY: $API_KEY" \
         -H "Content-Type: application/json" \
         -d "$json_data")
 
