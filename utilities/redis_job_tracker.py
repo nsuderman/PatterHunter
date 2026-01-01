@@ -15,10 +15,16 @@ class JobTracker:
 
     def __init__(self, redis_client: Optional[redis.Redis], job_name: str):
         if redis_client is None:
-            # Create Redis client with hardcoded settings and 10-second timeout
+            # Create Redis client from env vars or defaults
+            import os
+            from dotenv import load_dotenv
+            load_dotenv()
+
+            host = os.environ.get("REDIS_HOST", "localhost")
+            port = int(os.environ.get("REDIS_PORT", 6379))
             self.r = redis.Redis(
-                host="162.236.68.89",
-                port=6380,
+                host=host,
+                port=port,
                 decode_responses=True,
                 socket_timeout=10,
             )

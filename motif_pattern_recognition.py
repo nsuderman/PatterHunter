@@ -1,13 +1,6 @@
 import os
 
-os.environ["RAY_enable_autoscaler"] = "1"
-os.environ["RAY_ENABLE_AUTOSCHEDULER_V2"] = "1"
-os.environ["RAY_max_concurrency"] = "12"
-os.environ["RAY_autoscaler_idle_timeout_minutes"] = "2"
-os.environ["RAY_TASK_RESOURCE_WEIGHTING"] = "1.0"  # ← NEW: gives more work to big GPUs
-os.environ["RAY_GPU_RESOURCE_WEIGHTING"] = "1.0"  # ← NEW: same for GPUs
 os.environ["PYTORCH_ALLOC_CONF"] = "expandable_segments:True,max_split_size_mb:128"
-os.environ["RAY_LOG_TO_STDERR"] = "0"
 
 import gc
 import io
@@ -15,7 +8,6 @@ import csv
 from datetime import datetime as dt
 from typing import List, Literal
 from collections import defaultdict
-import ray
 import numpy as np
 import pandas as pd
 import pickle
@@ -32,25 +24,12 @@ import warnings
 import sys
 from dotenv import load_dotenv
 import pytz
+from concurrent.futures import ProcessPoolExecutor, as_completed
 
 from logger.logger import logger
 from utilities.redis_job_tracker import JobTracker
 
 warnings.filterwarnings("ignore")
-
-# Check if Ray is running
-try:
-    ray.init()
-    print("Ray initialized successfully")
-    logger.info("Ray initialized successfully")
-except Exception as e:
-    print(f"Ray is not running or failed to initialize: {e}")
-    logger.error(f"Ray is not running or failed to initialize: {e}")
-    sys.exit(1)
-logging.getLogger("ray.autoscaler").setLevel(logging.ERROR)
-logging.getLogger("ray").setLevel(logging.ERROR)
-logging.getLogger("ray.worker").setLevel(logging.ERROR)
-
 
 # ————————————————————— Utilities (Standalone) —————————————————————
 
@@ -370,6 +349,62 @@ def compute_batch_matches_radius(
     )
 
 
+def process_batch_gpu(
+    data_numpy, meta_tensor_numpy, start, end, distance_threshold=0.35
+):
+    """
+    Standalone function to process a batch on GPU.
+    Can be called by Ray remote function OR directly by local loop.
+    """
+    full_data_cpu = torch.tensor(data_numpy)  # On CPU
+    full_meta_tensor = torch.tensor(meta_tensor_numpy, device="cuda")
+
+    torch.cuda.empty_cache()
+
+    queries = full_data_cpu[start:end].cuda()  # Move queries to GPU
+    indices = torch.arange(start, end, device="cuda")
+
+    if len(queries) == 0:
+        return [], [], []
+
+    # Radius search for ALL matches
+    q_indices, m_indices, dists = compute_batch_matches_radius(
+        queries,
+        full_data_cpu,
+        indices,
+        0,
+        query_meta_tensor=full_meta_tensor,
+        cand_meta_tensor=full_meta_tensor,
+        chunk_size=4096,
+        threshold=distance_threshold,
+    )
+
+    # Filter trivial matches
+    if len(q_indices) > 0:
+        q_meta = full_meta_tensor[q_indices]
+        m_meta = full_meta_tensor[m_indices]
+
+        # Check 1: Same Symbol
+        same_sym = q_meta[:, 0] == m_meta[:, 0]
+
+        # Check 2: Overlapping Time
+        time_diff = torch.abs(q_meta[:, 2] - m_meta[:, 2])
+        max_window = torch.max(q_meta[:, 1], m_meta[:, 1])
+        overlap = time_diff < (max_window // 2)
+
+        # Exclusion mask
+        exclude = same_sym & overlap
+
+        # Keep only valid
+        valid = ~exclude
+
+        q_indices = q_indices[valid]
+        m_indices = m_indices[valid]
+        dists = dists[valid]
+
+    return q_indices.cpu().numpy(), m_indices.cpu().numpy(), dists.cpu().numpy()
+
+
 class AllSubsequencesDataset(Dataset):
     def __init__(self, all_subs, common_len=100):
         # all_subs is a list of dicts with 'data' (numpy array)
@@ -441,6 +476,8 @@ class MotifEngine:
         windows=[30, 45, 60, 75, 90, 120],
         motif_file: str | None = None,
         process_date: str | None = None,
+        lookback: int = 20,
+        min_match_count: int = 2,
     ):
         self.start_date = start_date
         self.min_pattern_gains = min_pattern_gains
@@ -450,6 +487,8 @@ class MotifEngine:
         self.windows = windows
         self.motif_file = motif_file
         self.process_date = process_date
+        self.lookback = lookback
+        self.min_match_count = min_match_count
 
         self.tracker = JobTracker(None, "motif_pattern_recognition")
 
@@ -501,20 +540,25 @@ class MotifEngine:
                     "Scan", f"Running simulation using motifs from {self.motif_file}..."
                 )
                 self.load_motifs(self.motif_file)
-                results = self.process_motifs(process_date=self.process_date)
+                results = self.process_motifs(
+                    process_date=self.process_date, current_window=self.lookback
+                )
                 self.tracker.finish(success=True)
                 return results
 
-            self.tracker.set_phase("1/4", "Initializing DB and Ray")
+            self.tracker.set_phase("1/4", "Initializing DB")
             self.init_db()
-            self.ray_status = self.ray_connect()
+
+            print("Running in LOCAL MODE (Ray Removed)")
+            logger.info("Running in LOCAL MODE (Ray Removed)")
+            self.tracker.set_phase("1/4", "Running in LOCAL MODE")
 
             self.tracker.set_phase("2/4", "Fetching Symbols and Prices")
             self.symbols = self.get_large_cap_symbols()
             self.run_distributed_motif_search()
 
             self.tracker.set_phase("3/4", "Processing Motifs")
-            results = self.process_motifs()
+            results = self.process_motifs(current_window=self.lookback)
 
             self.tracker.set_phase("4/4", "Scan Complete")
             self.tracker.finish(success=True)
@@ -523,80 +567,6 @@ class MotifEngine:
             logger.error(f"Scan failed: {e}")
             self.tracker.finish(success=False)
             raise
-
-    # ————————————————————— Utilities —————————————————————
-    def ray_connect(self) -> dict:
-        ray_dict = {
-            "ray_is_available": None,
-            "available_gpus": None,
-            "available_cpus": None,
-            "full_resources": None,
-        }
-
-        try:
-            if ray.is_initialized():
-                pass
-            else:
-                ray.init(
-                    address="auto",
-                    ignore_reinit_error=True,
-                    logging_level=logging.WARNING,
-                    runtime_env={
-                        "working_dir": os.path.dirname(os.path.abspath(__file__)),
-                        "excludes": [
-                            ".venv/",
-                            ".git/",
-                            "__pycache__/",
-                            "logs/",
-                            "*.log",
-                            "*.log.*",
-                            "motifs.pkl",
-                        ],
-                    },
-                )
-
-            # Success → get real resources
-            resources = ray.cluster_resources()
-            ray_dict["ray_is_available"] = True
-            ray_dict["available_gpus"] = int(resources.get("GPU", 0))
-            ray_dict["available_cpus"] = int(resources.get("CPU", 0))
-            ray_dict["full_resources"] = resources
-
-            # Extract GPU names (keys that start with 'rtx', 'gtx', 'a', 'h', 'v', 't' followed by numbers, or just exclude standard keys)
-            # Heuristic: keys that are not standard Ray resources
-            standard_keys = {
-                "CPU",
-                "GPU",
-                "memory",
-                "object_store_memory",
-                "node",
-                "accelerator_type",
-            }
-            gpu_names = [
-                k
-                for k in resources.keys()
-                if k not in standard_keys
-                and not k.startswith("node:")
-                and not k.startswith("accelerator_type:")
-            ]
-            gpu_str = ", ".join(gpu_names)
-
-            print(
-                f"✓ Confirmed: Using Ray cluster for distributed processing! [{gpu_str}]"
-            )
-            logger.info(
-                f"✓ Confirmed: Using Ray cluster for distributed processing! [{gpu_str}]"
-            )
-            self.tracker.set_phase(
-                "Scan",
-                f"✓ Confirmed: Using Ray cluster for distributed processing! [{gpu_str}]",
-            )
-            return ray_dict
-        except Exception as e:
-            print(e)
-            logger.error(str(e))
-            self.tracker.set_phase("1/4", str(e))
-            return ray_dict
 
     def init_db(self):
         print("Ensuring database tables exist...")
@@ -811,6 +781,48 @@ class MotifEngine:
             )
         return results
 
+    def _process_batch_results(self, q_idxs, m_idxs, d_vals, dataset, sub_cache):
+        """Helper to process raw indices/distances into result dicts."""
+        batch_results = []
+        for k in range(len(q_idxs)):
+            q_idx = int(q_idxs[k])
+            m_idx = int(m_idxs[k])
+            d = float(d_vals[k])
+
+            q_sub = torch.from_numpy(dataset.data_np[q_idx])
+            m_sub = torch.from_numpy(dataset.data_np[m_idx])
+
+            # NEW: Same direction filter
+            q_trend = q_sub[-1] - q_sub[0]
+            m_trend = m_sub[-1] - m_sub[0]
+            if torch.sign(q_trend) != torch.sign(m_trend):
+                continue  # skip if one goes up and other down
+
+            qm = dataset.meta[q_idx]
+            mm = dataset.meta[m_idx]
+
+            qkey = (qm[0], qm[2], qm[1])
+            mkey = (mm[0], mm[2], mm[1])
+
+            batch_results.append(
+                {
+                    "distance": d,
+                    "query_meta": qm,
+                    "match_meta": mm,
+                    "symbol_a": qm[0],
+                    "symbol_b": mm[0],
+                    "future_30d_gain_a": float(sub_cache.get(qkey, 1.0)),
+                    "future_30d_gain_b": float(sub_cache.get(mkey, 1.0)),
+                    "start_date_a": qm[3],
+                    "end_date_a": qm[4],
+                    "start_date_b": mm[3],
+                    "end_date_b": mm[4],
+                    "window_a": qm[1],
+                    "window_b": mm[1],
+                }
+            )
+        return batch_results
+
     # ————————————————————— Search —————————————————————
     def get_large_cap_symbols(self):
         query = (
@@ -829,10 +841,7 @@ class MotifEngine:
             self.tracker.set_phase("2/4", f"Error fetching symbols: {e}")
             return []
 
-    def run_distributed_motif_search(
-        self,
-        ray_data=None,
-    ):
+    def run_distributed_motif_search(self):
         engine = create_engine(
             self._conn_string, pool_size=5, max_overflow=10, pool_recycle=3600
         )
@@ -878,34 +887,28 @@ class MotifEngine:
             with self.tracker.get_tqdm(
                 total=len(prices_dict), desc="Stocks → Subs"
             ) as pbar:
-                is_cpu = (
-                    ray_data is None
-                    or ray_data.get("run_mode", "cpu") == "cpu"
-                    or ray_data.get("available_cpus", 0) < 1
-                )
-
-                stock_futures = {}
-                for sym in prices_dict:
-                    prices_list, dates_list = prices_dict[sym]
-                    task = ray.remote(num_cpus=1)(extract_strong_moves_only)
-                    stock_futures[sym] = task.remote(
-                        sym,
-                        prices_list,
-                        dates_list,
-                        self.windows,
-                        self.min_pattern_gains,
-                        self.max_pattern_gains,
-                    )
-
-                while stock_futures:
-                    ready, _ = ray.wait(list(stock_futures.values()), num_returns=1)
-                    future = ready[0]
-                    sym = [k for k, v in stock_futures.items() if v == future][0]
-                    del stock_futures[sym]
-                    subs = ray.get(future)
-                    for sub in subs:
-                        yield sub
-                    pbar.update(1)
+                # Local mode using ProcessPoolExecutor
+                with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
+                    future_to_sym = {
+                        executor.submit(
+                            extract_strong_moves_only,
+                            sym,
+                            prices_dict[sym][0],
+                            prices_dict[sym][1],
+                            self.windows,
+                            self.min_pattern_gains,
+                            self.max_pattern_gains,
+                        ): sym
+                        for sym in prices_dict
+                    }
+                    for future in as_completed(future_to_sym):
+                        try:
+                            subs = future.result()
+                            for sub in subs:
+                                yield sub
+                        except Exception as exc:
+                            logger.error(f"Generated an exception: {exc}")
+                        pbar.update(1)
 
         all_subs = []
         for sub in stream_all_subsequences(prices_dict):
@@ -925,8 +928,6 @@ class MotifEngine:
         dataset = AllSubsequencesDataset(all_subs, common_len=100)
 
         # 3. AGGRESSIVELY FREE MEMORY
-        # The list of dicts 'all_subs' and 'prices_dict' are huge (GBs of overhead).
-        # We only need 'dataset' (Tensors) and 'sub_cache' (Dict) now.
         del all_subs
         del prices_dict
         import gc
@@ -939,20 +940,15 @@ class MotifEngine:
         )
         # --- MEMORY OPTIMIZATION END ---
 
-        loader = DataLoader(dataset, batch_size=2048, shuffle=False, num_workers=0)
+        # loader = DataLoader(dataset, batch_size=2048, shuffle=False, num_workers=0)
 
-        # 4. Use Zero-Copy for Ray Object Store
-        # dataset.data is a CPU tensor backed by self.data_np.
-        # We put the numpy array directly.
-        data_ref = ray.put(dataset.data_np)
-        # We DO NOT put 'meta' (list of tuples) or 'sub_cache' (dict) to Ray anymore.
-        # This saves massive memory and serialization overhead.
-        # We only put the integer meta tensor for masking.
-        meta_tensor_ref = ray.put(dataset.meta_tensor.numpy())
+        # 4. Use Zero-Copy (Local)
+        # In local mode, we just keep references to the numpy arrays
+        data_numpy = dataset.data_np
+        meta_tensor_numpy = dataset.meta_tensor.numpy()
 
         # --- MEMORY OPTIMIZATION START ---
         # We no longer need the Torch tensors in the driver process.
-        # We only need dataset.data_np (numpy) and dataset.meta (list) for result reconstruction.
         del dataset.data
         del dataset.meta_tensor
         gc.collect()
@@ -966,42 +962,38 @@ class MotifEngine:
         def estimate_max_batch_size(total_subs, vram_mb=8000):
             """
             Estimate max batch size to fit in VRAM.
-            Accounts for: full dataset (total_subs * 100 * 4 bytes), overhead (500MB),
-            and dist matrix (batch_size * chunk_size * 4 bytes, chunk_size=16384).
             """
-            chunk_size = 16384
+            chunk_size = 4096  # Matches process_batch_gpu chunk_size
             full_data_mb = total_subs * 100 * 4 / 1e6  # float32
             overhead_mb = 500
             available_mb = vram_mb - overhead_mb - full_data_mb
             if available_mb <= 0 or total_subs == 0:
                 return 1000
-            max_batch = available_mb * 1e6 / (chunk_size * 4)
+            # Considere dist matrix (float32) + indices (int64) + mask overhead
+            # approx 32 bytes per interaction
+            max_batch = available_mb * 1e6 / (chunk_size * 32)
             return max(1, int(max_batch))
 
         # 1. Extrapolate based on dataset size
-        # Target ~5,000 items per batch to keep (batch_size * 16384) matrix memory safe
-        # 5000 * 16384 * 8 bytes (int64) = ~650MB per mask matrix
-        target_items_per_batch = 5000
+        # Adjusted to 15k for balance between speed and stability (was 30k)
+        target_items_per_batch = 15000
         n_batches = int(total / target_items_per_batch)
 
         # 2. Clamp between 10 and 300
         n_batches = max(10, min(n_batches, 300))
 
         # 3. Safety Check: Ensure we don't OOM on 8GB cards
-        # Calculate max safe batch size considering full dataset overhead
         full_data_mb = total * 100 * 4 / 1e6
         overhead_mb = 500
         available_for_batch = 7500 - full_data_mb - overhead_mb  # Target 7.5GB
 
         if available_for_batch > 0:
-            chunk_size = 16384
-            # Assume ~32 bytes per interaction (dists float32 + time_diff int64 + masks + overhead)
+            chunk_size = 4096 # Matches process_batch_gpu
             bytes_per_interaction = 32
             max_safe_batch = int(
                 available_for_batch * 1e6 / (chunk_size * bytes_per_interaction)
             )
 
-            # If current n_batches results in unsafe batch_size, increase n_batches
             current_batch_size = total // n_batches
             if current_batch_size > max_safe_batch:
                 n_batches = int(total / max_safe_batch) + 1
@@ -1021,151 +1013,36 @@ class MotifEngine:
             (i, min(i + batch_size, total)) for i in range(0, total, batch_size)
         ]
 
-        # Removed the nested run_gpu_chunk definition from here to avoid closure issues
-        # It is now defined inside the 'ray' block below with proper arguments
-
         print(f"Launching motif search ...")
         logger.info(f"Launching motif search ...")
         self.tracker.set_phase("2/4", "Launching motif search")
 
         motifs = []
-
-        @ray.remote(num_gpus=1)
-        def run_one_small_batch(start: int, end: int, distance_threshold: float = 0.35):
-            # Reconstruct tensors - Keep full data on CPU to save GPU memory
-            data_numpy = ray.get(data_ref)
-            full_data_cpu = torch.tensor(data_numpy)  # On CPU
-
-            meta_tensor_numpy = ray.get(meta_tensor_ref)
-            full_meta_tensor = torch.tensor(meta_tensor_numpy, device="cuda")
-
-            torch.cuda.empty_cache()
-
-            queries = full_data_cpu[start:end].cuda()  # Move queries to GPU
-            indices = torch.arange(start, end, device="cuda")
-
-            if len(queries) == 0:
-                return []
-
-            # Radius search for ALL matches
-            q_indices, m_indices, dists = compute_batch_matches_radius(
-                queries,
-                full_data_cpu,
-                indices,
-                0,
-                query_meta_tensor=full_meta_tensor,
-                cand_meta_tensor=full_meta_tensor,
-                threshold=distance_threshold,  # Reduced from 0.45 to limit noise
-            )
-
-            # Return raw indices and distances (minimal payload)
-            # We filter trivial matches using TENSORS here to avoid sending metadata
-
-            # Filter trivial matches (same stock, overlapping time)
-            # meta_tensor columns: [sym_id, window, start_idx]
-            if len(q_indices) > 0:
-                q_meta = full_meta_tensor[q_indices]
-                m_meta = full_meta_tensor[m_indices]
-
-                # Check 1: Same Symbol
-                same_sym = q_meta[:, 0] == m_meta[:, 0]
-
-                # Check 2: Overlapping Time
-                # time_diff = abs(q_start - m_start)
-                time_diff = torch.abs(q_meta[:, 2] - m_meta[:, 2])
-                # overlap threshold = max(q_window, m_window) // 2
-                max_window = torch.max(q_meta[:, 1], m_meta[:, 1])
-                overlap = time_diff < (max_window // 2)
-
-                # Exclusion mask
-                exclude = same_sym & overlap
-
-                # Keep only valid
-                valid = ~exclude
-
-                q_indices = q_indices[valid]
-                m_indices = m_indices[valid]
-                dists = dists[valid]
-
-            return q_indices.cpu().numpy(), m_indices.cpu().numpy(), dists.cpu().numpy()
-
-        futures = [
-            run_one_small_batch.remote(start, end) for start, end in batch_ranges
-        ]
-
-        print(f"   Running {len(futures)} batches with live progress & accurate ETA...")
-        logger.info(
-            f"   Running {len(futures)} batches with live progress & accurate ETA..."
-        )
-        self.tracker.set_phase(
-            "2/4",
-            f"Running {len(futures)} GPU batches",
-        )
-        self.tracker.reset_processed()
         all_motifs = []
 
-        # THIS IS THE MAGIC — live updates every time a batch finishes
+        # Local Mode execution
+        print(f"   Running {len(batch_ranges)} batches locally on GPU...")
+        logger.info(f"   Running {len(batch_ranges)} batches locally on GPU...")
+        self.tracker.set_phase(
+            "2/4",
+            f"Running {len(batch_ranges)} batches locally",
+        )
+        self.tracker.reset_processed()
+
         with self.tracker.get_tqdm(
-            total=len(futures),
-            desc="GPU Batches",
+            total=len(batch_ranges),
+            desc="GPU Batches (Local)",
             bar_format="{l_bar}{bar} | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
         ) as pbar:
-            remaining = len(futures)
-            while remaining > 0:
-                # Wait for AT LEAST one batch to finish (timeout = 5 sec so we update often)
-                done, futures = ray.wait(futures, num_returns=1, timeout=5.0)
-
-                if done:  # at least one finished
-                    # Result is tuple of numpy arrays (q_indices, m_indices, dists)
-                    q_idxs, m_idxs, d_vals = ray.get(done[0])
-
-                    # Reconstruct result dicts in Driver (Main Process)
-                    # This uses the driver's 'dataset.meta' and 'sub_cache'
-                    batch_results = []
-                    for k in range(len(q_idxs)):
-                        q_idx = int(q_idxs[k])
-                        m_idx = int(m_idxs[k])
-                        d = float(d_vals[k])
-
-                        q_sub = torch.from_numpy(dataset.data_np[q_idx])
-                        m_sub = torch.from_numpy(dataset.data_np[m_idx])
-
-                        # NEW: Same direction filter
-                        q_trend = q_sub[-1] - q_sub[0]
-                        m_trend = m_sub[-1] - m_sub[0]
-                        if torch.sign(q_trend) != torch.sign(m_trend):
-                            continue  # skip if one goes up and other down
-
-                        qm = dataset.meta[q_idx]
-                        mm = dataset.meta[m_idx]
-
-                        qkey = (qm[0], qm[2], qm[1])
-                        mkey = (mm[0], mm[2], mm[1])
-
-                        batch_results.append(
-                            {
-                                "distance": d,
-                                "query_meta": qm,
-                                "match_meta": mm,
-                                "symbol_a": qm[0],
-                                "symbol_b": mm[0],
-                                "future_30d_gain_a": float(sub_cache.get(qkey, 1.0)),
-                                "future_30d_gain_b": float(sub_cache.get(mkey, 1.0)),
-                                "start_date_a": qm[3],
-                                "end_date_a": qm[4],
-                                "start_date_b": mm[3],
-                                "end_date_b": mm[4],
-                                "window_a": qm[1],
-                                "window_b": mm[1],
-                            }
-                        )
-
-                    all_motifs.extend(batch_results)
-                    pbar.update(1)
-                    remaining -= 1
-                else:
-                    # No batch finished in 5 sec → just refresh the bar so ETA stays accurate
-                    pbar.refresh()
+            for start, end in batch_ranges:
+                q_idxs, m_idxs, d_vals = process_batch_gpu(
+                    data_numpy, meta_tensor_numpy, start, end
+                )
+                batch_results = self._process_batch_results(
+                    q_idxs, m_idxs, d_vals, dataset, sub_cache
+                )
+                all_motifs.extend(batch_results)
+                pbar.update(1)
 
         # --- MEMORY OPTIMIZATION START ---
         # We are done with the dataset and cache.
@@ -1429,7 +1306,8 @@ class MotifEngine:
         else:
             target_date = pd.Timestamp.now().date()
 
-        query = f"SELECT * FROM stock.get_live_breakouts('{target_date}'::date)"
+        # Dynamic criteria based on class instance variables
+        query = f"SELECT * FROM stock.get_live_breakouts('{target_date}'::date, {self.lookback}, {self.break_out_gains}, {self.min_match_count})"
         df_live = pd.read_sql(query, self._engine)
 
         if not df_live.empty:
@@ -1559,6 +1437,18 @@ if __name__ == "__main__":
         help="Date to process motifs for (YYYY-MM-DD)",
     )
     parser.add_argument(
+        "--lookback",
+        type=int,
+        default=20,
+        help="Number of days to look back for live breakouts",
+    )
+    parser.add_argument(
+        "--min_match_count",
+        type=int,
+        default=2,
+        help="Minimum number of historical matches for a live breakout",
+    )
+    parser.add_argument(
         "--include_banner",
         action="store_true",
         dest="include_banner",
@@ -1580,5 +1470,7 @@ if __name__ == "__main__":
         windows=args.windows,
         motif_file=args.motif_file,
         process_date=args.process_date,
+        lookback=args.lookback,
+        min_match_count=args.min_match_count,
     )
     engine.run_scan()
