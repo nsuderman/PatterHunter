@@ -1174,6 +1174,13 @@ class MotifEngine:
         if "distance" in df.columns:
             df.rename(columns={"distance": "dtw_distance"}, inplace=True)
 
+        # FINAL QUALITY FILTER: Ensure no old/cached loose matches leak in
+        original_count = len(df)
+        df = df[df["dtw_distance"] <= self.distance_threshold].copy()
+        if len(df) < original_count:
+            print(f"   Filtered out {original_count - len(df):,} matches exceeding distance threshold ({self.distance_threshold})")
+            logger.info(f"   Filtered out {original_count - len(df):,} matches exceeding distance threshold ({self.distance_threshold})")
+
         print("   Calculating dates and filters...")
         logger.info("   Calculating dates and filters...")
         self.tracker.set_phase("3/4", "   Calculating dates and filters...")
