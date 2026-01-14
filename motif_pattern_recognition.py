@@ -142,9 +142,13 @@ def is_strong_upward_move(
     """
     Keep only subsequences that end with a strong upward move
     min_gain = 25%+, max_gain = 300% (to avoid dead stocks that 100x'd over years)
+
+    Also keeps recent subsequences (where future gain is unknown) to act as live queries.
     """
     log_prices = safe_log_prices(prices)
     returns = np.diff(log_prices)  # daily log returns
+
+    total_len = len(returns)
 
     strong_subs = []
     for sub in subs:
@@ -152,15 +156,22 @@ def is_strong_upward_move(
         m = sub["m"]
         end_idx = start_idx + m - 1
 
-        if end_idx + 1 >= len(returns):
-            continue
+        # We check if we have enough future data to calculate the gain
+        # We need indices up to: end_idx + gain_days
+        # returns array has valid indices 0 to total_len-1
 
-        # Forward 30-day return after the pattern
-        future_ret = np.sum(returns[end_idx + 1 : end_idx + gain_days + 1])
-        gain = np.exp(future_ret) - 1
+        if end_idx + gain_days < total_len:
+            # HISTORICAL: We have enough data to verify the outcome
+            future_ret = np.sum(returns[end_idx + 1 : end_idx + gain_days + 1])
+            gain = np.exp(future_ret) - 1
 
-        if min_pattern_gains <= gain <= max_pattern_gains:
-            sub["future_30d_gain"] = gain
+            if min_pattern_gains <= gain <= max_pattern_gains:
+                sub["future_30d_gain"] = gain
+                strong_subs.append(sub)
+        else:
+            # LIVE/RECENT: Not enough data to verify outcome yet
+            # Keep it as a candidate query
+            sub["future_30d_gain"] = 0.0
             strong_subs.append(sub)
 
     return strong_subs
@@ -477,7 +488,8 @@ class MotifEngine:
         motif_file: str | None = None,
         process_date: str | None = None,
         lookback: int = 20,
-        min_match_count: int = 2,
+        min_match_count: int = 5,
+        distance_threshold: float = 0.31,
     ):
         self.start_date = start_date
         self.min_pattern_gains = min_pattern_gains
@@ -489,6 +501,7 @@ class MotifEngine:
         self.process_date = process_date
         self.lookback = lookback
         self.min_match_count = min_match_count
+        self.distance_threshold = distance_threshold
 
         self.tracker = JobTracker(None, "motif_pattern_recognition")
 
@@ -1445,8 +1458,14 @@ if __name__ == "__main__":
     parser.add_argument(
         "--min_match_count",
         type=int,
-        default=2,
+        default=5,
         help="Minimum number of historical matches for a live breakout",
+    )
+    parser.add_argument(
+        "--distance_threshold",
+        type=float,
+        default=0.31,
+        help="Max DTW distance for a valid match (lower is stricter)",
     )
     parser.add_argument(
         "--include_banner",
@@ -1472,5 +1491,6 @@ if __name__ == "__main__":
         process_date=args.process_date,
         lookback=args.lookback,
         min_match_count=args.min_match_count,
+        distance_threshold=args.distance_threshold,
     )
     engine.run_scan()
