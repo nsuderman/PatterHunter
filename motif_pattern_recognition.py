@@ -1280,15 +1280,16 @@ class MotifEngine:
             )
             
             # DB Write
-            if first_flush:
-                print(f"   [Flush] Truncating table and saving {len(df_save)} records...")
-                with self._engine.begin() as conn:
-                    conn.execute(text("TRUNCATE TABLE explosive_motifs"))
-                first_flush = False
-            else:
-                 print(f"   [Flush] Appending {len(df_save)} records...")
+            # Use a 'loading' table to allow zero-downtime atomic swap at the end
+            loading_table = "explosive_motifs_loading"
             
-            self.fast_to_sql(df_save, "explosive_motifs")
+            if first_flush:
+                with self._engine.begin() as conn:
+                    conn.execute(text(f"CREATE TABLE IF NOT EXISTS {loading_table} (LIKE explosive_motifs INCLUDING ALL)"))
+                    conn.execute(text(f"TRUNCATE TABLE {loading_table}"))
+                first_flush = False
+            
+            self.fast_to_sql(df_save, loading_table)
             
         # ----------------------------------------------------------------------
         
@@ -1342,8 +1343,6 @@ class MotifEngine:
                             "end_date_b": mm[4],
                             "window_a": qm[1],
                             "window_b": mm[1],
-                            # We don't need shape data for DB save, drop it to save RAM in buffer
-                            # "normalized_subseq_a": ...
                         })
                         
                 else:
@@ -1363,6 +1362,15 @@ class MotifEngine:
         if self.validate_mode and all_motifs:
             flush_results(all_motifs)
             all_motifs = []
+
+        # ATOMIC SWAP: Now that the run is 100% complete, swap the tables
+        if not first_flush: # If we actually wrote something
+             print("\n   Search complete. Performing atomic table swap...")
+             with self._engine.begin() as conn:
+                 conn.execute(text("TRUNCATE TABLE explosive_motifs"))
+                 conn.execute(text("INSERT INTO explosive_motifs SELECT * FROM explosive_motifs_loading"))
+                 conn.execute(text("DROP TABLE explosive_motifs_loading"))
+             print("   Database updated successfully.")
 
         # --- MEMORY OPTIMIZATION START ---
         del dataset
