@@ -1318,32 +1318,317 @@ class MotifEngine:
                 )
                 
                 if self.validate_mode:
+    def run_distributed_motif_search(self):
+        engine = create_engine(
+            self._conn_string, pool_size=5, max_overflow=10, pool_recycle=3600
+        )
+
+        # ——————————————————————————————————————————————————————————————————————
+        # 1. SETUP VALIDATION MODE (If Enabled)
+        # ——————————————————————————————————————————————————————————————————————
+        query_numpy = None
+        query_meta_numpy = None
+        query_ds = None  # Ensure scope visibility
+        
+        if self.validate_mode:
+            print(f"\nVALIDATION MODE ENABLED: Loading motifs from {self.motif_file} as QUERIES...")
+            logger.info(f"VALIDATION MODE ENABLED: Loading motifs from {self.motif_file} as QUERIES...")
+            self.tracker.set_phase("Scan", "VALIDATION MODE ENABLED")
+            
+            # 1a. Override Gain Filter to fetch ALL history (Losers included)
+            print("   >>> OVERRIDING min_pattern_gains to -1.0 to include LOSERS for validation.")
+            self.min_pattern_gains = -1.0
+            
+            # 1b. Load Query Motifs
+            if not self.motif_file or not os.path.exists(self.motif_file):
+                 raise FileNotFoundError(f"Cannot run validation mode: Motif file {self.motif_file} not found.")
+                 
+            with open(self.motif_file, "rb") as f:
+                raw_motifs = pickle.load(f)
+            
+            print(f"   Loaded {len(raw_motifs):,} query motifs.")
+            
+            # 1c. Convert Queries to Dataset Format (Numpy) - WITH DEDUPLICATION
+            query_subs = []
+            seen_queries = set()
+            
+            for m in raw_motifs:
+                # Deduplication Key
+                sym = m["symbol_a"]
+                start = m["start_date_a"]
+                # Motif structure stores metadata in query_meta tuple
+                # Index 2 is the original start_idx
+                real_start_idx = m["query_meta"][2] if "query_meta" in m else 0
+                win = m["window_a_days"] if "window_a_days" in m else m["window_a"]
+                
+                if (sym, start, win) in seen_queries:
+                    continue
+                seen_queries.add((sym, start, win))
+            
+                # We validate 'normalized_subseq_a' (the pattern shape)
+                d = np.array(m["normalized_subseq_a"], dtype=np.float32)
+                query_subs.append({
+                    "data": d,
+                    "symbol": sym,
+                    "m": win,
+                    "start_idx": real_start_idx, # Use actual index for exclusion logic
+                    "start_date": start,
+                    "end_date": m["end_date_a"]
+                })
+            
+            print(f"   Deduplication: Reduced {len(raw_motifs):,} raw matches to {len(query_subs):,} unique patterns.")
+            
+            query_ds = AllSubsequencesDataset(query_subs, common_len=100)
+            query_numpy = query_ds.data_np
+            query_meta_numpy = query_ds.meta_tensor.numpy()
+            
+            print("   Query dataset prepared.")
+
+
+        # ——————————————————————————————————————————————————————————————————————
+        # 2. BATCHED MARKET SEARCH (Prevents System RAM OOM)
+        # ——————————————————————————————————————————————————————————————————————
+        symbols_to_process = [s for s in self.symbols if s != "GOOG"]
+        stock_batch_size = 600 # Process 600 stocks at a time (~10M candidates max)
+        
+        first_flush = True
+        all_symbols_results = [] # Used only in Discovery mode
+        
+        # Split symbols into batches
+        symbol_batches = [symbols_to_process[i:i + stock_batch_size] for i in range(0, len(symbols_to_process), stock_batch_size)]
+        
+        print(f"Starting batched market search ({len(symbol_batches)} market chunks)...")
+
+        for batch_idx, current_symbols in enumerate(symbol_batches):
+            print(f"\n>>> PROCESSING MARKET CHUNK {batch_idx+1}/{len(symbol_batches)} ({len(current_symbols)} stocks)")
+            
+            # 2a. Fetch Prices for this batch
+            prices_dict = {}
+            for sym in current_symbols:
+                try:
+                    sql_str = (
+                        f"SELECT date, adj_close as close "
+                        "FROM stock.prices_daily "
+                        f"WHERE symbol = '{sym}' AND date >= '{self.start_date}' ORDER BY date"
+                    )
+                    with engine.connect() as conn:
+                        df = pd.read_sql(sql_str, conn)
+                    if len(df) >= 300:
+                        prices_dict[sym] = (
+                            df["close"].values.astype(np.float64).tolist(),
+                            df["date"].values.tolist(),
+                        )
+                except Exception as e:
+                    print(f"Error fetching {sym}: {e}")
+
+            if not prices_dict:
+                continue
+
+            # 2b. Extract Subsequences for this batch
+            def stream_all_subsequences_batched_local(prices_dict):
+                with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
+                    future_to_sym = {
+                        executor.submit(
+                            extract_strong_moves_only,
+                            sym,
+                            prices_dict[sym][0],
+                            prices_dict[sym][1],
+                            self.windows,
+                            self.min_pattern_gains,
+                            self.max_pattern_gains,
+                        ): sym
+                        for sym in prices_dict
+                    }
+                    for future in as_completed(future_to_sym):
+                        try:
+                            subs = future.result()
+                            if subs:
+                                yield subs
+                        except Exception as exc:
+                            logger.error(f"Generated an exception: {exc}")
+
+            data_arrays_list = [] 
+            meta_list = []        
+            sub_cache = {}        
+            
+            for stock_subs in stream_all_subsequences_batched_local(prices_dict):
+                for sub in stock_subs:
+                    sub_cache[(sub["symbol"], sub["start_idx"], sub["m"])] = sub.get("future_30d_gain")
+                
+                stock_meta = [
+                    (s["symbol"], s["m"], s["start_idx"], s.get("start_date"), s.get("end_date"))
+                    for s in stock_subs
+                ]
+                meta_list.extend(stock_meta);
+                
+                stock_data = np.stack([s["data"] for s in stock_subs])
+                data_arrays_list.append(stock_data)
+                del stock_subs
+
+            if not data_arrays_list:
+                continue
+                
+            data_numpy = np.concatenate(data_arrays_list)
+            del data_arrays_list
+            del prices_dict
+            gc.collect()
+            
+            dataset = AllSubsequencesDataset(data_np=data_numpy, meta_list=meta_list)
+            meta_tensor_numpy = dataset.meta_tensor.numpy()
+            
+            del dataset.data
+            del dataset.meta_tensor
+            gc.collect()
+            
+            total_candidates = len(data_numpy)
+            print(f"   Candidates in this chunk: {total_candidates:,}")
+
+            # 2c. Configure Batching for Search
+            if self.validate_mode:
+                queries_source = query_numpy
+                queries_meta = query_meta_numpy
+                search_batch_size = 500 
+            else:
+                queries_source = data_numpy # Self-join
+                queries_meta = meta_tensor_numpy
+                target_items_per_batch = 15000
+                n_batches = int(total_candidates / target_items_per_batch)
+                n_batches = max(10, min(n_batches, 300))
+                search_batch_size = (total_candidates + n_batches - 1) // n_batches
+            
+            total_queries = len(queries_source)
+            batch_ranges = [
+                (i, min(i + search_batch_size, total_queries)) for i in range(0, total_queries, search_batch_size)
+            ]
+
+            # 2d. Helper: Flush
+            def flush_results_local(results_list):
+                nonlocal first_flush
+                if not results_list:
+                    return
+                
+                df = pd.DataFrame(results_list)
+                if "distance" in df.columns:
+                    df.rename(columns={"distance": "dtw_distance"}, inplace=True)
+                
+                if self.process_date:
+                    today = pd.Timestamp(self.process_date)
+                else:
+                    today = pd.Timestamp(dt.now().date())
+
+                df["end_date_a"] = pd.to_datetime(df["end_date_a"])
+                df["end_date_b"] = pd.to_datetime(df["end_date_b"])
+                
+                bg = self.break_out_gains
+                if self.validate_mode:
+                     mask = pd.Series(True, index=df.index)
+                else:
+                     cond_hist = (df["future_30d_gain_a"] >= bg) & (df["future_30d_gain_b"] >= bg)
+                     mask = cond_hist
+                
+                df_save = df[mask].copy()
+                if df_save.empty:
+                    return
+
+                df_save = df_save[~((df_save["symbol_a"] == df_save["symbol_b"]) & (df_save["start_date_a"] == df_save["start_date_b"]))]
+                if df_save.empty:
+                    return
+
+                cst = pytz.timezone("US/Central")
+                df_save["discovered_at"] = dt.now(cst).strftime("%Y-%m-%d %H:%M:%S")
+                df_save.rename(columns={"window_a": "window_a_days", "window_b": "window_b_days"}, inplace=True)
+                df_save = df_save.dropna(subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"])
+                df_save["symbol_a"] = df_save["symbol_a"].astype(str)
+                df_save["start_date_a"] = df_save["start_date_a"].astype(str)
+                df_save["symbol_b"] = df_save["symbol_b"].astype(str)
+                df_save["start_date_b"] = df_save["start_date_b"].astype(str)
+
+                df_save = df_save.sort_values("dtw_distance", ascending=True)
+                df_save = df_save.drop_duplicates(subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"], keep="first")
+
+                df_db = df_save.drop(columns=["query_meta", "match_meta", "pair_sig", "normalized_subseq_a", "normalized_subseq_b", "days_a_old", "days_b_old", "is_live_a", "is_live_b"], errors="ignore")
+                
+                loading_table = "explosive_motifs_loading"
+                if first_flush:
+                    with self._engine.begin() as conn:
+                        conn.execute(text(f"CREATE TABLE IF NOT EXISTS {loading_table} (LIKE explosive_motifs INCLUDING ALL)"))
+                        conn.execute(text(f"TRUNCATE TABLE {loading_table}"))
+                    first_flush = False
+                
+                self.fast_to_sql(df_db, loading_table)
+
+            # 2e. Execute GPU Search for this batch of symbols
+            current_batch_results = []
+            flush_interval = 5 # Flush every 5 batches
+            
+            with self.tracker.get_tqdm(total=len(batch_ranges), desc=f"GPU (Chunk {batch_idx+1})") as pbar:
+                for i, (start, end) in enumerate(batch_ranges):
+                    q_batch = queries_source[start:end]
+                    q_indices_global = np.arange(start, end)
+                    
+                    q_out_idxs, m_out_idxs, d_vals = process_batch_gpu(
+                        q_batch, q_indices_global, data_numpy, meta_tensor_numpy,
+                        query_meta_tensor=queries_meta[start:end], distance_threshold=self.distance_threshold
+                    )
+                    
                     for k in range(len(q_out_idxs)):
-                        q_idx = int(q_out_idxs[k])
-                        m_idx = int(m_out_idxs[k])
-                        d = float(d_vals[k])
-                        
-                        qm = query_ds.meta[q_idx]
+                        q_idx, m_idx, d = int(q_out_idxs[k]), int(m_out_idxs[k]), float(d_vals[k])
+                        qm = query_ds.meta[q_idx] if self.validate_mode else dataset.meta[q_idx]
                         mm = dataset.meta[m_idx]
+                        qkey, mkey = (qm[0], qm[2], qm[1]), (mm[0], mm[2], mm[1])
                         
-                        qkey = (qm[0], qm[2], qm[1])
-                        mkey = (mm[0], mm[2], mm[1])
+                        res = {
+                            "distance": d, "query_meta": qm, "match_meta": mm, "symbol_a": qm[0], "symbol_b": mm[0],
+                            "future_30d_gain_a": 0.0, "future_30d_gain_b": float(sub_cache.get(mkey, 0.0)),
+                            "start_date_a": qm[3], "end_date_a": qm[4], "start_date_b": mm[3], "end_date_b": mm[4],
+                            "window_a": qm[1], "window_b": mm[1]
+                        }
                         
-                        all_motifs.append({
-                            "distance": d,
-                            "query_meta": qm,
-                            "match_meta": mm,
-                            "symbol_a": qm[0],
-                            "symbol_b": mm[0],
-                            "future_30d_gain_a": 0.0,
-                            "future_30d_gain_b": float(sub_cache.get(mkey, 0.0)),
-                            "start_date_a": qm[3],
-                            "end_date_a": qm[4],
-                            "start_date_b": mm[3],
-                            "end_date_b": mm[4],
-                            "window_a": qm[1],
-                            "window_b": mm[1],
-                        })
+                        if not self.validate_mode:
+                            # Discovery Mode needs shape data for motifs.pkl
+                            res["normalized_subseq_a"] = data_numpy[q_idx].tolist()
+                            res["normalized_subseq_b"] = data_numpy[m_idx].tolist()
+                            res["future_30d_gain_a"] = float(sub_cache.get(qkey, 1.0))
+                            
+                        current_batch_results.append(res)
+                    
+                    pbar.update(1);
+                    if self.validate_mode and (i + 1) % flush_interval == 0:
+                        flush_results_local(current_batch_results)
+                        current_batch_results = []
+            
+            # End of symbol batch
+            if self.validate_mode:
+                flush_results_local(current_batch_results)
+            else:
+                all_symbols_results.extend(current_batch_results)
+            
+            # AGGRESSIVE CLEANUP before next symbol batch
+            del data_numpy
+            del dataset
+            del sub_cache
+            del meta_list
+            gc.collect()
+            torch.cuda.empty_cache()
+
+        # ——————————————————————————————————————————————————————————————————————
+        # 3. FINALIZE (Atomic Swap or Save Pickle)
+        # ——————————————————————————————————————————————————————————————————————
+        if self.validate_mode:
+            if not first_flush:
+                 print("\n   Search complete. Performing atomic table swap...")
+                 with self._engine.begin() as conn:
+                     conn.execute(text("TRUNCATE TABLE explosive_motifs"))
+                     conn.execute(text("INSERT INTO explosive_motifs SELECT * FROM explosive_motifs_loading"))
+                     conn.execute(text("DROP TABLE explosive_motifs_loading"))
+                 print("   Database updated successfully.")
+            return []
+        else:
+            # Discovery Mode Finalize
+            self.motifs = all_symbols_results
+            self.save_motifs("motifs.pkl")
+            print(f"   Found {len(self.motifs):,} high-quality explosive motifs!")
+            return self.motifs
                         
                 else:
                     batch_results = self._process_batch_results(
