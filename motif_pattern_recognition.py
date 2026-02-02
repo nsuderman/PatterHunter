@@ -288,18 +288,24 @@ def compute_batch_matches_radius(
     # Prepare query meta info once
     q_sym, q_len, q_start = None, None, None
     if query_meta_tensor is not None:
-        q_meta = query_meta_tensor[query_indices.cpu()].to(device)
-        q_sym = q_meta[:, 0].unsqueeze(1)
-        q_len = q_meta[:, 1].unsqueeze(1)
-        q_start = q_meta[:, 2].unsqueeze(1)
+        # Note: query_meta_tensor should already be on GPU and align with query_batch
+        # query_indices are global. We need relative indices to index q_meta if it's just the batch.
+        # However, if we pass the FULL meta tensor, we index with global.
+        # Let's assume we index relative to the batch start.
+        q_rel_indices = query_indices - query_indices[0]
+        q_rows = query_meta_tensor[q_rel_indices]
+        q_sym = q_rows[:, 0].unsqueeze(1)
+        q_len = q_rows[:, 1].unsqueeze(1)
+        q_start = q_rows[:, 2].unsqueeze(1)
 
     for i in range(0, N, chunk_size):
-        cand_chunk = candidate_batch[i : i + chunk_size].to(device)
+        # candidate_batch is already a GPU chunk
+        cand_chunk = candidate_batch[i : i + chunk_size]
 
         with autocast(device_type="cuda"):
             dots = torch.matmul(query_batch, cand_chunk.T)
             # Normalized z-score distance
-            dists = torch.sqrt(2.0 * (1.0 - dots / L))
+            dists = torch.sqrt(2.0 * torch.clamp(1.0 - dots / L, min=0.0))
 
         dists = dists.to(torch.float32)
 
@@ -314,9 +320,8 @@ def compute_batch_matches_radius(
 
         # Mask Trivial Matches (Exclusion Zone)
         if q_sym is not None and cand_meta_tensor is not None:
-            c_chunk_meta = cand_meta_tensor[
-                start_val : start_val + cand_chunk.shape[0]
-            ].to(device)
+            # cand_meta_tensor is already a GPU chunk
+            c_chunk_meta = cand_meta_tensor[i : i + cand_chunk.shape[0]]
             c_sym = c_chunk_meta[:, 0].unsqueeze(0)
             c_start = c_chunk_meta[:, 2].unsqueeze(0)
 
@@ -367,10 +372,11 @@ def process_batch_gpu(
     candidate_meta_tensor,
     query_meta_tensor=None,
     distance_threshold=0.35,
+    max_cand_vram_chunk=2000000, # Approx 800MB per chunk for 100-len float32
 ):
     """
     Standalone function to process a batch on GPU.
-    Supports both Self-Join (Discovery) and Targeted Search (Validation).
+    Optimized for massive candidate sets that exceed VRAM.
     """
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
@@ -378,71 +384,68 @@ def process_batch_gpu(
     queries = torch.tensor(query_batch_cpu, device=device)
     q_indices = torch.tensor(query_indices, device=device)
     
-    # Ensure meta tensors are on GPU
-    cand_meta = torch.tensor(candidate_meta_tensor, device=device)
-    q_meta = None
-    if query_meta_tensor is not None:
-        q_meta = torch.tensor(query_meta_tensor, device=device)
-    else:
-        # If no query meta provided, assume queries are subset of candidates and share meta
-        # (This handles the legacy self-join case if indices align, but safer to be explicit)
-        q_meta = cand_meta
+    # Move Query Meta to GPU (This should be the meta for the batch ONLY)
+    q_meta = torch.tensor(query_meta_tensor, device=device)
 
-    candidate_data_cpu = torch.tensor(candidate_data_cpu) # Ensure tensor wrapper
+    candidate_data_cpu = torch.from_numpy(candidate_data_cpu) if isinstance(candidate_data_cpu, np.ndarray) else candidate_data_cpu
+    candidate_meta_tensor = torch.from_numpy(candidate_meta_tensor) if isinstance(candidate_meta_tensor, np.ndarray) else candidate_meta_tensor
 
-    torch.cuda.empty_cache()
+    all_q_out = []
+    all_m_out = []
+    all_d_out = []
 
-    if len(queries) == 0:
+    total_candidates = candidate_data_cpu.shape[0]
+
+    # ——————————————————————————————————————————————————————————————————————
+    # CHUNKED CANDIDATE SEARCH (Fits 38M candidates into 8GB VRAM)
+    # ——————————————————————————————————————————————————————————————————————
+    for start_cand in range(0, total_candidates, max_cand_vram_chunk):
+        end_cand = min(start_cand + max_cand_vram_chunk, total_candidates)
+        
+        # Load only this chunk of candidates into VRAM
+        cand_chunk = candidate_data_cpu[start_cand:end_cand].to(device)
+        cand_meta_chunk = candidate_meta_tensor[start_cand:end_cand].to(device)
+
+        # Radius search for matches in this chunk
+        q_chunk_indices, m_chunk_indices, dists_chunk = compute_batch_matches_radius(
+            queries,
+            cand_chunk,
+            q_indices,
+            start_cand, # Global start index for this chunk
+            query_meta_tensor=q_meta,
+            cand_meta_tensor=cand_meta_chunk,
+            chunk_size=4096, # Internal inner-chunk batching
+            threshold=distance_threshold,
+        )
+
+        # Filter trivial matches (Inside the chunk)
+        if len(q_chunk_indices) > 0:
+            # Indexing relative to the query batch
+            q_rows = q_meta[q_chunk_indices - q_indices[0]]
+            # Indexing relative to the candidate chunk
+            m_rows = cand_meta_chunk[m_chunk_indices - start_cand]
+
+            same_sym = q_rows[:, 0] == m_rows[:, 0]
+            time_diff = torch.abs(q_rows[:, 2] - m_rows[:, 2])
+            max_window = torch.max(q_rows[:, 1], m_rows[:, 1])
+            overlap = time_diff < (max_window // 2)
+
+            exclude = same_sym & overlap
+            valid = ~exclude
+
+            all_q_out.append(q_chunk_indices[valid].cpu())
+            all_m_out.append(m_chunk_indices[valid].cpu())
+            all_d_out.append(dists_chunk[valid].cpu())
+
+        # Cleanup chunk to free VRAM for next iteration
+        del cand_chunk
+        del cand_meta_chunk
+        torch.cuda.empty_cache()
+
+    if not all_q_out:
         return [], [], []
 
-    # Radius search for ALL matches
-    q_out_indices, m_out_indices, dists = compute_batch_matches_radius(
-        queries,
-        candidate_data_cpu,
-        q_indices,
-        0, # cand_indices_start (assuming candidate_data_cpu is the full set starting at 0)
-        query_meta_tensor=q_meta,
-        cand_meta_tensor=cand_meta,
-        chunk_size=4096,
-        threshold=distance_threshold,
-    )
-
-    # Filter trivial matches
-    if len(q_out_indices) > 0:
-        # We need to look up meta for the results
-        # The indices returned are global indices into the respective tensors
-        
-        # Careful: q_meta might be different from cand_meta in validation mode
-        # compute_batch_matches_radius handles the distance calculation
-        # but here we do post-filtering
-        
-        # We need to map the output indices back to the meta properties
-        # q_out_indices points to the query set
-        # m_out_indices points to the candidate set
-        
-        # Ensure we are indexing the correct tensors
-        q_rows = q_meta[q_out_indices]
-        m_rows = cand_meta[m_out_indices]
-
-        # Check 1: Same Symbol
-        same_sym = q_rows[:, 0] == m_rows[:, 0]
-
-        # Check 2: Overlapping Time
-        time_diff = torch.abs(q_rows[:, 2] - m_rows[:, 2])
-        max_window = torch.max(q_rows[:, 1], m_rows[:, 1])
-        overlap = time_diff < (max_window // 2)
-
-        # Exclusion mask
-        exclude = same_sym & overlap
-
-        # Keep only valid
-        valid = ~exclude
-
-        q_out_indices = q_out_indices[valid]
-        m_out_indices = m_out_indices[valid]
-        dists = dists[valid]
-
-    return q_out_indices.cpu().numpy(), m_out_indices.cpu().numpy(), dists.cpu().numpy()
+    return torch.cat(all_q_out).numpy(), torch.cat(all_m_out).numpy(), torch.cat(all_d_out).numpy()
 
 
 class AllSubsequencesDataset(Dataset):
@@ -1293,7 +1296,7 @@ class MotifEngine:
                     q_indices_global,
                     data_numpy,
                     meta_tensor_numpy,
-                    query_meta_tensor=queries_meta, # Explicitly pass query meta
+                    query_meta_tensor=queries_meta[start:end], # Slice to match batch
                     distance_threshold=self.distance_threshold
                 )
                 
