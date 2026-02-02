@@ -1469,235 +1469,131 @@ class MotifEngine:
         current_window: int = 10,
         process_date: str | None = None,
     ):
-        if not self.motifs:
-            print("No motifs found.")
-            logger.info("No motifs found.")
-            self.tracker.set_phase("3/4", "No motifs found.")
-            return
+        # Optimization: Only process motifs in memory if they exist (Discovery mode)
+        if self.motifs:
+            is_simulation = process_date is not None
+            clear_motifs = not is_simulation
+            save_historical = not is_simulation
 
-        # If a specific date is passed, we assume this is a re-run/simulation.
-        # In that case, we DO NOT clear motifs (so we can run again) and DO NOT save historicals (to avoid dupes).
-        is_simulation = process_date is not None
-        clear_motifs = not is_simulation
-        save_historical = not is_simulation
+            print(f"Processing {len(self.motifs):,} raw matches...")
+            df = pd.DataFrame(self.motifs)
+            if clear_motifs:
+                self.motifs = None
+                gc.collect()
 
-        print(f"Processing {len(self.motifs):,} raw matches...")
-        logger.info(f"Processing {len(self.motifs):,} raw matches...")
-        self.tracker.set_phase(
-            "Scan", f"Processing {len(self.motifs):,} raw matches..."
-        )
-        print("   Converting to DataFrame for vectorized processing...")
-        logger.info("   Converting to DataFrame for vectorized processing...")
-        self.tracker.set_phase(
-            "Scan", "   Converting to DataFrame for vectorized processing..."
-        )
+            if "distance" in df.columns:
+                df.rename(columns={"distance": "dtw_distance"}, inplace=True)
 
-        # Optimize memory: Convert to DF and delete list immediately
-        df = pd.DataFrame(self.motifs)
-        if clear_motifs:
-            self.motifs = None
-            gc.collect()
+            df = df[df["dtw_distance"] <= self.distance_threshold].copy()
+            
+            if process_date:
+                today = pd.Timestamp(process_date)
+            else:
+                today = pd.Timestamp(dt.now().date())
 
-        # FIX: Rename distance to dtw_distance if needed
-        if "distance" in df.columns:
-            df.rename(columns={"distance": "dtw_distance"}, inplace=True)
+            df["end_date_a"] = pd.to_datetime(df["end_date_a"])
+            df["end_date_b"] = pd.to_datetime(df["end_date_b"])
+            df["days_a_old"] = (today - df["end_date_a"]).dt.days
+            df["days_b_old"] = (today - df["end_date_b"]).dt.days
+            df["is_live_a"] = (df["days_a_old"] <= current_window) & (df["days_a_old"] >= 0)
+            df["is_live_b"] = (df["days_b_old"] <= current_window) & (df["days_b_old"] >= 0)
 
-        # FINAL QUALITY FILTER: Ensure no old/cached loose matches leak in
-        original_count = len(df)
-        df = df[df["dtw_distance"] <= self.distance_threshold].copy()
-        if len(df) < original_count:
-            print(f"   Filtered out {original_count - len(df):,} matches exceeding distance threshold ({self.distance_threshold})")
-            logger.info(f"   Filtered out {original_count - len(df):,} matches exceeding distance threshold ({self.distance_threshold})")
+            bg = self.break_out_gains
+            cond_hist = (df["future_30d_gain_a"] >= bg) & (df["future_30d_gain_b"] >= bg)
+            cond_live_a = (df["is_live_a"]) & (df["future_30d_gain_b"] >= bg)
+            cond_live_b = (df["is_live_b"]) & (df["future_30d_gain_a"] >= bg)
 
-        print("   Calculating dates and filters...")
-        logger.info("   Calculating dates and filters...")
-        self.tracker.set_phase("3/4", "   Calculating dates and filters...")
-        if process_date:
-            today = pd.Timestamp(process_date)
-            print(f"   Using process_date: {today.date()} (Simulation Mode)")
-            logger.info(f"   Using process_date: {today.date()} (Simulation Mode)")
-            self.tracker.set_phase(
-                "Scan", f"   Using process_date: {today.date()} (Simulation Mode)"
-            )
-        else:
-            today = pd.Timestamp(dt.now().date())
+            if self.validate_mode:
+                mask_save = pd.Series(True, index=df.index)
+            else:
+                mask_save = cond_hist | cond_live_a | cond_live_b
+            
+            df_save = df[mask_save].copy()
+            cst = pytz.timezone("US/Central")
+            df_save["discovered_at"] = dt.now(cst).strftime("%Y-%m-%d %H:%M:%S")
+            df_save.rename(columns={"window_a": "window_a_days", "window_b": "window_b_days"}, inplace=True)
+            df_save = df_save.dropna(subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"])
+            
+            # Sort/Dedupe for DB safety
+            df_save = df_save.sort_values("dtw_distance", ascending=True)
+            df_save = df_save.drop_duplicates(subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"])
 
-        # Convert dates to datetime
-        df["end_date_a"] = pd.to_datetime(df["end_date_a"])
-        df["end_date_b"] = pd.to_datetime(df["end_date_b"])
+            if save_historical:
+                print(f"   Saving {len(df_save):,} deduplicated records to database...")
+                # Note: Full scan uses atomic swap in run_distributed_motif_search.
+                # This call is for simulations/edge cases.
+                self.fast_to_sql(df_save, "explosive_motifs")
 
-        # Calculate days old
-        df["days_a_old"] = (today - df["end_date_a"]).dt.days
-        df["days_b_old"] = (today - df["end_date_b"]).dt.days
+        # ——————————————————————————————————————————————————————————————————————
+        # FINAL QUALITY REPORT (Webapp Style: Win Rate > 50%, Return > 10%)
+        # ——————————————————————————————————————————————————————————————————————
+        print("\n" + "═"*80)
+        print(" QUALIFIED MOTIF REPORT (Win Rate > 50%, Avg Return > 10%)")
+        print("═"*80)
 
-        # Identify Live
-        # Must be within window AND in the past (days_old >= 0) relative to process_date
-        df["is_live_a"] = (df["days_a_old"] <= current_window) & (df["days_a_old"] >= 0)
-        df["is_live_b"] = (df["days_b_old"] <= current_window) & (df["days_b_old"] >= 0)
-
-        bg = self.break_out_gains
-
-        # Conditions
-        # 1. Both historical gains > threshold
-        cond_hist = (df["future_30d_gain_a"] >= bg) & (df["future_30d_gain_b"] >= bg)
-
-        # 2. Live A (A is recent, B is historical gain > threshold)
-        cond_live_a = (df["is_live_a"]) & (df["future_30d_gain_b"] >= bg)
-
-        # 3. Live B (B is recent, A is historical gain > threshold)
-        cond_live_b = (df["is_live_b"]) & (df["future_30d_gain_a"] >= bg)
-
-        # Rows to save to explosive_motifs (Historical DB)
-        if self.validate_mode:
-            # VALIDATION MODE: Save EVERYTHING (Winners & Losers)
-            # We want to see the failures to calculate the true Win Rate.
-            mask_save = pd.Series(True, index=df.index)
-        else:
-            # DISCOVERY MODE: Only save the winners (Optimization)
-            mask_save = cond_hist | cond_live_a | cond_live_b
+        # Query to calculate true stats from the bias-free database
+        report_query = f"""
+            SELECT 
+                symbol_a as symbol,
+                start_date_a as date,
+                window_a_days as window,
+                count(*) as match_count,
+                avg(future_30d_gain_b) * 100 as avg_return_pct,
+                (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) * 100 as win_rate_pct
+            FROM explosive_motifs
+            GROUP BY 1, 2, 3
+            HAVING avg(future_30d_gain_b) > 0.10 
+               AND (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) > 0.5
+            ORDER BY win_rate_pct DESC, avg_return_pct DESC
+            LIMIT 50;
+        """
         
-        df_save = df[mask_save].copy()
+        try:
+            df_qual = pd.read_sql(report_query, self._engine)
+            if not df_qual.empty:
+                for _, row in df_qual.iterrows():
+                    print(
+                        f"   {row.symbol:8} ({row.date}) | Window: {row.window:3}d "
+                        f"| Matches: {int(row.match_count):3} "
+                        f"| Win Rate: {row.win_rate_pct:5.1f}% "
+                        f"| Avg Return: +{row.avg_return_pct:5.1f}%"
+                    )
+            else:
+                print("   No motifs met the qualified thresholds (Win Rate > 50% and Return > 10%).")
+        except Exception as e:
+            print(f"   Error generating report: {e}")
 
-        # Add discovered_at in CST
-        cst = pytz.timezone("US/Central")
-        df_save["discovered_at"] = dt.now(cst).strftime("%Y-%m-%d %H:%M:%S")
-
-        # Rename columns to match table schema
-        df_save.rename(
-            columns={"window_a": "window_a_days", "window_b": "window_b_days"},
-            inplace=True,
-        )
-
-        # Drop rows with NaN in key columns to ensure deduplication works
-        df_save = df_save.dropna(
-            subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"]
-        )
-
-        # Ensure key columns are strings for consistent deduplication
-        df_save["symbol_a"] = df_save["symbol_a"].astype(str)
-        df_save["start_date_a"] = df_save["start_date_a"].astype(str)
-        df_save["symbol_b"] = df_save["symbol_b"].astype(str)
-        df_save["start_date_b"] = df_save["start_date_b"].astype(str)
-
-        # Generate Pattern IDs for explosive_motifs
-        df_save["pattern_a_id"] = (
-            df_save["symbol_a"]
-            + "_"
-            + df_save["end_date_a"].dt.strftime("%Y-%m-%d")
-            + "_"
-            + df_save["window_a_days"].astype(str)
-        )
-        df_save["pattern_b_id"] = (
-            df_save["symbol_b"]
-            + "_"
-            + df_save["end_date_b"].dt.strftime("%Y-%m-%d")
-            + "_"
-            + df_save["window_b_days"].astype(str)
-        )
-
-        # Deduplicate bidirectional pairs (A-B vs B-A) to prevent double counting in DB
-        # We create a canonical signature for each pair
-        p_a = df_save["pattern_a_id"]
-        p_b = df_save["pattern_b_id"]
-        # Use numpy where to create a sorted pair string
-        df_save["pair_sig"] = np.where(p_a < p_b, p_a + "|" + p_b, p_b + "|" + p_a)
-
-        df_save = df_save.drop_duplicates(subset=["pair_sig"])
-        df_save = df_save.drop_duplicates(
-            subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"],
-            keep="first",
-        )
-        df_save = df_save.drop_duplicates()
-
-        # Ensure only expected columns are present
-        df_save = df_save.drop(
-            columns=[
-                "query_meta",
-                "match_meta",
-                "days_a_old",
-                "days_b_old",
-                "is_live_a",
-                "is_live_b",
-                "pair_sig",
-            ],
-            errors="ignore",
-        )
-
-        # Always refresh explosive_motifs on full scan
-        if save_historical:
-            print(f"   Deduplicated records saved to database: {len(df_save)}")
-            logger.info(f"   Deduplicated records saved to database: {len(df_save)}")
-            self.tracker.set_phase(
-                "Scan", f"   Deduplicated records saved to database: {len(df_save)}"
-            )
-
-            # Atomic refresh: Truncate and reload in a single transaction
-            with self._engine.begin() as conn:
-                conn.execute(text("TRUNCATE TABLE explosive_motifs"))
-                print("   Table truncated for atomic refresh.")
-
-            self.fast_to_sql(df_save, "explosive_motifs")
-        else:
-            print("   Skipping save to explosive_motifs (save_historical=False).")
-            logger.info("   Skipping save to explosive_motifs (save_historical=False).")
-            self.tracker.set_phase(
-                "Scan", "   Skipping save to explosive_motifs (save_historical=False)."
-            )
-
-        # --- MEMORY OPTIMIZATION START ---
-        del df_save
-        gc.collect()
-        print("   Memory cleanup: Freed historical DataFrames.")
-        logger.info("   Memory cleanup: Freed historical DataFrames.")
-        self.tracker.set_phase(
-            "Scan", "   Memory cleanup: Freed historical DataFrames."
-        )
-        # --- MEMORY OPTIMIZATION END ---
-
-        # Query live breakouts using the database function
+        # ——————————————————————————————————————————————————————————————————————
+        # LIVE BREAKOUTS DETECTED (Recent Matches)
+        # ——————————————————————————————————————————————————————————————————————
         if process_date:
             target_date = pd.to_datetime(process_date).date()
         else:
             target_date = pd.Timestamp.now().date()
 
-        # Dynamic criteria based on class instance variables
-        query = f"SELECT * FROM stock.get_live_breakouts('{target_date}'::date, {self.lookback}, {self.break_out_gains}, {self.min_match_count})"
-        df_live = pd.read_sql(query, self._engine)
+        print("\n" + "═"*80)
+        print(f" LIVE BREAKOUTS DETECTED (As of {target_date})")
+        print("═"*80)
 
-        if not df_live.empty:
-            print("\n" + "╔" + "═" * 80 + "╗")
-            self.tracker.set_phase("3/4", "\n" + "╔" + "═" * 80 + "╗")
-            print("    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY")
-            self.tracker.set_phase(
-                "Scan", "    LIVE EXPLOSIVE BREAKOUTS DETECTED TODAY"
-            )
-            print("╚" + "═" * 80 + "╝")
-            self.tracker.set_phase("3/4", "╚" + "═" * 80 + "╝")
-            for _, row in df_live.sort_values(
-                "match_count", ascending=False
-            ).iterrows():
-                print(
-                    f"   {row.symbol:8} → {row.match_count:3} matches "
-                    f"| Avg Return: +{row.avg_return_pct:5.1f}% "
-                    f"| Closest Historical Match: {row.best_historical_match:6} (dist {row.dtw_distance:.4f}) "
-                    f"| ended {row.days_since_pattern_end} days ago"
-                )
-            print("═" * 82)
-            self.tracker.set_phase("3/4", "═" * 82)
-        else:
-            print("   No live explosive breakouts today.")
-            logger.info("   No live explosive breakouts today.")
-            self.tracker.set_phase("3/4", "   No live explosive breakouts today.")
+        query_live = f"SELECT * FROM stock.get_live_breakouts('{target_date}'::date, {self.lookback}, {self.break_out_gains}, {self.min_match_count})"
+        try:
+            df_live = pd.read_sql(query_live, self._engine)
+            if not df_live.empty:
+                for _, row in df_live.sort_values("match_count", ascending=False).iterrows():
+                    print(
+                        f"   {row.symbol:8} → {row.match_count:3} matches "
+                        f"| Avg Return: +{row.avg_return_pct:5.1f}% "
+                        f"| Best Match: {row.best_historical_match:6} (dist {row.dtw_distance:.4f}) "
+                        f"| ended {row.days_since_pattern_end} days ago"
+                    )
+            else:
+                print("   No live explosive breakouts detected in the recent window.")
+        except Exception as e:
+            # Table/Function might not exist yet in first run
+            pass
+            
+        print("═"*80 + "\n")
 
-        # --- MEMORY OPTIMIZATION START ---
-        # We have extracted everything we need.
-        # We can now free the massive df.
-        del df
-        gc.collect()
-        print("   Memory cleanup: Freed raw DataFrame.")
-        logger.info("   Memory cleanup: Freed raw DataFrame.")
-        self.tracker.set_phase("3/4", "   Memory cleanup: Freed raw DataFrame.")
-        # --- MEMORY OPTIMIZATION END ---
 
 
 def print_banner():
