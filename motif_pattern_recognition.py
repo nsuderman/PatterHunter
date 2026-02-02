@@ -651,7 +651,9 @@ class MotifEngine:
         raw_conn = self._engine.raw_connection()
         try:
             with raw_conn.cursor() as cur:
-                temp_table = f"temp_{table_name}_{int(time.time())}"
+                # Use pid and random int to ensure uniqueness even if called multiple times per second
+                temp_suffix = f"{int(time.time())}_{os.getpid()}_{np.random.randint(100000)}"
+                temp_table = f"temp_{table_name}_{temp_suffix}"
                 cur.execute(f"CREATE TEMP TABLE {temp_table} (LIKE {table_name} INCLUDING ALL)")
                 cur.execute(f"ALTER TABLE {temp_table} DROP CONSTRAINT IF EXISTS {temp_table}_pkey")
                 output = io.StringIO()
