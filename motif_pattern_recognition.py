@@ -1244,12 +1244,19 @@ class MotifEngine:
                 inplace=True,
             )
             
-            # Clean Keys
+            # CLEAN KEYS & DEDUPLICATE
             df_save = df_save.dropna(subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"])
             df_save["symbol_a"] = df_save["symbol_a"].astype(str)
             df_save["start_date_a"] = df_save["start_date_a"].astype(str)
             df_save["symbol_b"] = df_save["symbol_b"].astype(str)
             df_save["start_date_b"] = df_save["start_date_b"].astype(str)
+
+            # Sort by distance to keep the best match when deduplicating
+            df_save = df_save.sort_values("dtw_distance", ascending=True)
+            df_save = df_save.drop_duplicates(
+                subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"],
+                keep="first"
+            )
 
             # Generate IDs
             df_save["pattern_a_id"] = (
@@ -1383,27 +1390,37 @@ class MotifEngine:
 
     def fast_to_sql(self, df, table_name):
         """
-        Writes DataFrame to Postgres using COPY protocol (10x faster than to_sql).
+        Writes DataFrame to Postgres using COPY protocol with ON CONFLICT DO NOTHING.
         """
-        # Create a connection
         raw_conn = self._engine.raw_connection()
         try:
             with raw_conn.cursor() as cur:
+                # 1. Create a temporary table with the same structure
+                temp_table = f"temp_{table_name}_{int(time.time())}"
+                cur.execute(f"CREATE TEMP TABLE {temp_table} (LIKE {table_name} INCLUDING ALL)")
+                # Remove the PRIMARY KEY constraint from temp table to allow COPY to succeed
+                # even if there are duplicates within the batch (we'll handle them in the INSERT)
+                cur.execute(f"ALTER TABLE {temp_table} DROP CONSTRAINT IF EXISTS {temp_table}_pkey")
+
+                # 2. COPY into the temporary table
                 output = io.StringIO()
                 df.to_csv(output, sep="\t", header=False, index=False)
                 output.seek(0)
-
-                # Construct columns string
                 cols = ", ".join([f'"{c}"' for c in df.columns])
-
-                # Use copy_expert for maximum flexibility
-                sql = f"COPY {table_name} ({cols}) FROM STDIN WITH (FORMAT CSV, DELIMITER '\t', NULL '')"
+                sql = f"COPY {temp_table} ({cols}) FROM STDIN WITH (FORMAT CSV, DELIMITER '\t', NULL '')"
                 cur.copy_expert(sql, output)
+
+                # 3. Insert into the real table with conflict handling
+                insert_sql = f"""
+                    INSERT INTO {table_name} ({cols})
+                    SELECT {cols} FROM {temp_table}
+                    ON CONFLICT (symbol_a, start_date_a, symbol_b, start_date_b) DO NOTHING
+                """
+                cur.execute(insert_sql)
             raw_conn.commit()
         except Exception as e:
             print(f"Error in fast_to_sql: {e}")
             logger.error(f"Error in fast_to_sql: {e}")
-            self.tracker.set_phase("3/4", f"Error in fast_to_sql: {e}")
             raw_conn.rollback()
             raise
         finally:
