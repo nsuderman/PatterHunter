@@ -523,6 +523,16 @@ class MotifEngine:
             """))
         print("Database ready.")
 
+    def get_large_cap_symbols(self):
+        query = f"SELECT symbol, market_cap FROM stock.symbols_info WHERE market_cap > 1000000000 AND quote_type = 'EQUITY' ORDER BY market_cap DESC LIMIT {self.stock_limit}"
+        try:
+            with self._engine.connect() as conn:
+                df = pd.read_sql(query, conn)
+            return df["symbol"].tolist()
+        except Exception as e:
+            print(f"Error fetching symbols: {e}")
+            return []
+
     def run_distributed_motif_search(self):
         engine = self._engine
         query_numpy, query_meta_numpy, query_ds = None, None, None
