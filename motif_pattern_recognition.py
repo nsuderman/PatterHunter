@@ -1520,9 +1520,18 @@ class MotifEngine:
 
             if save_historical:
                 print(f"   Saving {len(df_save):,} deduplicated records to database...")
+                
+                # Cleanup extra columns that aren't in the DB schema
+                drop_cols = [
+                    "query_meta", "match_meta", "pair_sig", 
+                    "normalized_subseq_a", "normalized_subseq_b",
+                    "days_a_old", "days_b_old", "is_live_a", "is_live_b"
+                ]
+                df_db = df_save.drop(columns=drop_cols, errors="ignore")
+                
                 # Note: Full scan uses atomic swap in run_distributed_motif_search.
                 # This call is for simulations/edge cases.
-                self.fast_to_sql(df_save, "explosive_motifs")
+                self.fast_to_sql(df_db, "explosive_motifs")
 
         # ——————————————————————————————————————————————————————————————————————
         # FINAL QUALITY REPORT (Webapp Style: Win Rate > 50%, Return > 10%)
