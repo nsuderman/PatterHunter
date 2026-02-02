@@ -1175,24 +1175,119 @@ class MotifEngine:
         self.tracker.reset_processed()
 
         # ——————————————————————————————————————————————————————————————————————
-        # 4. EXECUTE SEARCH
+        # 4. EXECUTE SEARCH (With Conditional Incremental Flush)
         # ——————————————————————————————————————————————————————————————————————
+        
+        # We must flush results to DB incrementally ONLY in Validation Mode to avoid OOM.
+        # In Discovery Mode, we need to keep results in RAM to save 'motifs.pkl'.
+        first_flush = True
+        
+        def flush_results(results_list):
+            nonlocal first_flush
+            if not results_list:
+                return
+            
+            # Convert to DataFrame
+            df = pd.DataFrame(results_list)
+            
+            # Basic formatting (Rename/Filter)
+            if "distance" in df.columns:
+                df.rename(columns={"distance": "dtw_distance"}, inplace=True)
+            
+            # Calculate Dates
+            if self.process_date:
+                today = pd.Timestamp(self.process_date)
+            else:
+                today = pd.Timestamp(dt.now().date())
+
+            df["end_date_a"] = pd.to_datetime(df["end_date_a"])
+            df["end_date_b"] = pd.to_datetime(df["end_date_b"])
+            df["days_a_old"] = (today - df["end_date_a"]).dt.days
+            df["days_b_old"] = (today - df["end_date_b"]).dt.days
+            
+            # Save Logic
+            # In Validation Mode, we save everything.
+            bg = self.break_out_gains
+            if self.validate_mode:
+                 mask = pd.Series(True, index=df.index)
+            else:
+                 # Re-implement filter logic for Discovery (should match process_motifs)
+                 df["is_live_a"] = (df["days_a_old"] <= self.lookback) & (df["days_a_old"] >= 0)
+                 df["is_live_b"] = (df["days_b_old"] <= self.lookback) & (df["days_b_old"] >= 0)
+                 cond_hist = (df["future_30d_gain_a"] >= bg) & (df["future_30d_gain_b"] >= bg)
+                 cond_live_a = (df["is_live_a"]) & (df["future_30d_gain_b"] >= bg)
+                 cond_live_b = (df["is_live_b"]) & (df["future_30d_gain_a"] >= bg)
+                 mask = cond_hist | cond_live_a | cond_live_b
+            
+            df_save = df[mask].copy()
+            if df_save.empty:
+                return
+
+            # Add discovered_at
+            cst = pytz.timezone("US/Central")
+            df_save["discovered_at"] = dt.now(cst).strftime("%Y-%m-%d %H:%M:%S")
+            
+            # Rename columns
+            df_save.rename(
+                columns={"window_a": "window_a_days", "window_b": "window_b_days"},
+                inplace=True,
+            )
+            
+            # Clean Keys
+            df_save = df_save.dropna(subset=["symbol_a", "start_date_a", "symbol_b", "start_date_b"])
+            df_save["symbol_a"] = df_save["symbol_a"].astype(str)
+            df_save["start_date_a"] = df_save["start_date_a"].astype(str)
+            df_save["symbol_b"] = df_save["symbol_b"].astype(str)
+            df_save["start_date_b"] = df_save["start_date_b"].astype(str)
+
+            # Generate IDs
+            df_save["pattern_a_id"] = (
+                df_save["symbol_a"] + "_" + df_save["end_date_a"].dt.strftime("%Y-%m-%d") + "_" + df_save["window_a_days"].astype(str)
+            )
+            df_save["pattern_b_id"] = (
+                df_save["symbol_b"] + "_" + df_save["end_date_b"].dt.strftime("%Y-%m-%d") + "_" + df_save["window_b_days"].astype(str)
+            )
+
+            # Deduplicate Pair
+            p_a = df_save["pattern_a_id"]
+            p_b = df_save["pattern_b_id"]
+            df_save["pair_sig"] = np.where(p_a < p_b, p_a + "|" + p_b, p_b + "|" + p_a)
+            df_save = df_save.drop_duplicates(subset=["pair_sig"])
+            
+            # Drop extras
+            df_save = df_save.drop(
+                columns=["query_meta", "match_meta", "days_a_old", "days_b_old", "is_live_a", "is_live_b", "pair_sig", "normalized_subseq_a", "normalized_subseq_b"],
+                errors="ignore",
+            )
+            
+            # DB Write
+            if first_flush:
+                print(f"   [Flush] Truncating table and saving {len(df_save)} records...")
+                with self._engine.begin() as conn:
+                    conn.execute(text("TRUNCATE TABLE explosive_motifs"))
+                first_flush = False
+            else:
+                 print(f"   [Flush] Appending {len(df_save)} records...")
+            
+            self.fast_to_sql(df_save, "explosive_motifs")
+            
+        # ----------------------------------------------------------------------
+        
+        all_motifs = []
+        flush_interval = 2 # Flush every 2 batches
+        
         with self.tracker.get_tqdm(
             total=len(batch_ranges),
             desc="GPU Batches",
             bar_format="{l_bar}{bar} | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
         ) as pbar:
-            for start, end in batch_ranges:
+            for i, (start, end) in enumerate(batch_ranges):
                 
                 # Get the query batch
                 q_batch = queries_source[start:end]
                 q_indices_global = np.arange(start, end) # Indices relative to the Query Source
                 
-                # If Validation Mode, q_indices_global corresponds to the loaded motifs list indices
-                # If Discovery Mode, q_indices_global corresponds to data_numpy indices
-                
                 # Process Batch
-                # Note: We pass the FULL candidate set (data_numpy)
                 q_out_idxs, m_out_idxs, d_vals = process_batch_gpu(
                     q_batch, 
                     q_indices_global,
@@ -1202,32 +1297,11 @@ class MotifEngine:
                     distance_threshold=self.distance_threshold
                 )
                 
-                # Process Results
-                # We need to reconstruct the result dicts
-                # For this helper, we need a 'dataset' object that has .data_np and .meta
-                # Since we deleted dataset.data/meta, we can't use the helper directly unmodified
-                # UNLESS we re-wrap, or modify the helper.
-                # Let's modify the helper logic inline or wrap temporarily.
-                
-                # Actually, the helper uses `dataset.data_np` and `dataset.meta`.
-                # `dataset` object still exists, and `dataset.data_np` exists.
-                # `dataset.meta` (list) exists.
-                # So we can use `dataset` for the CANDIDATES.
-                
-                # BUT for QUERIES in Validation Mode, we need the query dataset.
-                
                 if self.validate_mode:
-                    # q_out_idxs are indices into query_ds
-                    # m_out_idxs are indices into dataset (candidates)
-                    
-                    # Manual result construction for validation to handle separate datasets
                     for k in range(len(q_out_idxs)):
                         q_idx = int(q_out_idxs[k])
                         m_idx = int(m_out_idxs[k])
                         d = float(d_vals[k])
-                        
-                        # Validation: We generally trust the query direction (it's a motif)
-                        # But check direction match just in case
                         
                         qm = query_ds.meta[q_idx]
                         mm = dataset.meta[m_idx]
@@ -1241,28 +1315,35 @@ class MotifEngine:
                             "match_meta": mm,
                             "symbol_a": qm[0],
                             "symbol_b": mm[0],
-                            # For query, gain is known from original file or cache?
-                            # Actually, query_ds doesn't have the gain cache.
-                            # We can set it to 0.0 or pass it through if we kept it.
-                            "future_30d_gain_a": 0.0, # Placeholder for query gain (known winner usually)
-                            "future_30d_gain_b": float(sub_cache.get(mkey, 0.0)), # THE TRUTH (Winner or Loser)
+                            "future_30d_gain_a": 0.0,
+                            "future_30d_gain_b": float(sub_cache.get(mkey, 0.0)),
                             "start_date_a": qm[3],
                             "end_date_a": qm[4],
                             "start_date_b": mm[3],
                             "end_date_b": mm[4],
                             "window_a": qm[1],
                             "window_b": mm[1],
+                            # We don't need shape data for DB save, drop it to save RAM in buffer
+                            # "normalized_subseq_a": ...
                         })
                         
                 else:
-                    # Discovery Mode (Self-Join)
-                    # Use existing helper
                     batch_results = self._process_batch_results(
                         q_out_idxs, m_out_idxs, d_vals, dataset, sub_cache
                     )
                     all_motifs.extend(batch_results)
                     
                 pbar.update(1)
+                
+                # Check Flush - ONLY IN VALIDATION MODE
+                if self.validate_mode and (i + 1) % flush_interval == 0:
+                    flush_results(all_motifs)
+                    all_motifs = [] # Clear RAM
+
+        # Final Flush - ONLY IN VALIDATION MODE
+        if self.validate_mode and all_motifs:
+            flush_results(all_motifs)
+            all_motifs = []
 
         # --- MEMORY OPTIMIZATION START ---
         del dataset
@@ -1274,15 +1355,20 @@ class MotifEngine:
         gc.collect()
         print("   Memory cleanup: Freed datasets.")
         # --- MEMORY OPTIMIZATION END ---
+        
+        # Discovery Mode: Save 'motifs.pkl' (all_motifs is full)
+        # Validation Mode: all_motifs is empty (already saved to DB)
+        
+        self.motifs = all_motifs 
 
-        print(f"   Found {len(all_motifs):,} matches!")
-        self.motifs = all_motifs
+        if not self.validate_mode:
+            self.save_motifs("motifs.pkl")
+            print(f"   Found {len(all_motifs):,} high-quality explosive motifs!")
+            return all_motifs
+        else:
+            print("   Validation complete. Results saved to database.")
+            return [] 
 
-        # Auto-save motifs
-        save_file = "motifs_validated.pkl" if self.validate_mode else "motifs.pkl"
-        self.save_motifs(save_file)
-
-        return all_motifs
 
     def fast_to_sql(self, df, table_name):
         """
