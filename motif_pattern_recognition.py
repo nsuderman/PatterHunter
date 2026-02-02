@@ -988,6 +988,9 @@ class MotifEngine:
                 # Deduplication Key
                 sym = m["symbol_a"]
                 start = m["start_date_a"]
+                # Motif structure stores metadata in query_meta tuple
+                # Index 2 is the original start_idx
+                real_start_idx = m["query_meta"][2] if "query_meta" in m else 0
                 win = m["window_a_days"] if "window_a_days" in m else m["window_a"]
                 
                 if (sym, start, win) in seen_queries:
@@ -995,13 +998,12 @@ class MotifEngine:
                 seen_queries.add((sym, start, win))
             
                 # We validate 'normalized_subseq_a' (the pattern shape)
-                # We want to see if this shape predicts gains in general
                 d = np.array(m["normalized_subseq_a"], dtype=np.float32)
                 query_subs.append({
                     "data": d,
                     "symbol": sym,
                     "m": win,
-                    "start_idx": 0,
+                    "start_idx": real_start_idx, # Use actual index for exclusion logic
                     "start_date": start,
                     "end_date": m["end_date_a"]
                 })
@@ -1223,6 +1225,12 @@ class MotifEngine:
                  mask = cond_hist | cond_live_a | cond_live_b
             
             df_save = df[mask].copy()
+            if df_save.empty:
+                return
+
+            # IDENTITY FILTER: Remove self-matches (Same stock, same date)
+            # These are inevitable in Validation Mode and must be stripped.
+            df_save = df_save[~((df_save["symbol_a"] == df_save["symbol_b"]) & (df_save["start_date_a"] == df_save["start_date_b"]))]
             if df_save.empty:
                 return
 
