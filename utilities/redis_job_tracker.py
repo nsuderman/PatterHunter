@@ -110,7 +110,16 @@ class JobTracker:
         pipe.hget(self.current_key, "total_records")
         start_time_str, processed_str, total_str = pipe.execute()
 
-        start_time = datetime.fromisoformat(start_time_str)
+        if start_time_str:
+            try:
+                start_time = datetime.fromisoformat(start_time_str)
+            except ValueError:
+                # Fallback if format is weird
+                start_time = datetime.utcnow()
+        else:
+            # Fallback if missing
+            start_time = datetime.utcnow()
+
         runtime = (datetime.utcnow() - start_time).total_seconds()
 
         processed = int(processed_str or 0)

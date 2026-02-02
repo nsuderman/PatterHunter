@@ -361,46 +361,75 @@ def compute_batch_matches_radius(
 
 
 def process_batch_gpu(
-    data_numpy, meta_tensor_numpy, start, end, distance_threshold=0.35
+    query_batch_cpu,
+    query_indices,
+    candidate_data_cpu,
+    candidate_meta_tensor,
+    query_meta_tensor=None,
+    distance_threshold=0.35,
 ):
     """
     Standalone function to process a batch on GPU.
-    Can be called by Ray remote function OR directly by local loop.
+    Supports both Self-Join (Discovery) and Targeted Search (Validation).
     """
-    full_data_cpu = torch.tensor(data_numpy)  # On CPU
-    full_meta_tensor = torch.tensor(meta_tensor_numpy, device="cuda")
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    
+    # Move queries to GPU
+    queries = torch.tensor(query_batch_cpu, device=device)
+    q_indices = torch.tensor(query_indices, device=device)
+    
+    # Ensure meta tensors are on GPU
+    cand_meta = torch.tensor(candidate_meta_tensor, device=device)
+    q_meta = None
+    if query_meta_tensor is not None:
+        q_meta = torch.tensor(query_meta_tensor, device=device)
+    else:
+        # If no query meta provided, assume queries are subset of candidates and share meta
+        # (This handles the legacy self-join case if indices align, but safer to be explicit)
+        q_meta = cand_meta
+
+    candidate_data_cpu = torch.tensor(candidate_data_cpu) # Ensure tensor wrapper
 
     torch.cuda.empty_cache()
-
-    queries = full_data_cpu[start:end].cuda()  # Move queries to GPU
-    indices = torch.arange(start, end, device="cuda")
 
     if len(queries) == 0:
         return [], [], []
 
     # Radius search for ALL matches
-    q_indices, m_indices, dists = compute_batch_matches_radius(
+    q_out_indices, m_out_indices, dists = compute_batch_matches_radius(
         queries,
-        full_data_cpu,
-        indices,
-        0,
-        query_meta_tensor=full_meta_tensor,
-        cand_meta_tensor=full_meta_tensor,
+        candidate_data_cpu,
+        q_indices,
+        0, # cand_indices_start (assuming candidate_data_cpu is the full set starting at 0)
+        query_meta_tensor=q_meta,
+        cand_meta_tensor=cand_meta,
         chunk_size=4096,
         threshold=distance_threshold,
     )
 
     # Filter trivial matches
-    if len(q_indices) > 0:
-        q_meta = full_meta_tensor[q_indices]
-        m_meta = full_meta_tensor[m_indices]
+    if len(q_out_indices) > 0:
+        # We need to look up meta for the results
+        # The indices returned are global indices into the respective tensors
+        
+        # Careful: q_meta might be different from cand_meta in validation mode
+        # compute_batch_matches_radius handles the distance calculation
+        # but here we do post-filtering
+        
+        # We need to map the output indices back to the meta properties
+        # q_out_indices points to the query set
+        # m_out_indices points to the candidate set
+        
+        # Ensure we are indexing the correct tensors
+        q_rows = q_meta[q_out_indices]
+        m_rows = cand_meta[m_out_indices]
 
         # Check 1: Same Symbol
-        same_sym = q_meta[:, 0] == m_meta[:, 0]
+        same_sym = q_rows[:, 0] == m_rows[:, 0]
 
         # Check 2: Overlapping Time
-        time_diff = torch.abs(q_meta[:, 2] - m_meta[:, 2])
-        max_window = torch.max(q_meta[:, 1], m_meta[:, 1])
+        time_diff = torch.abs(q_rows[:, 2] - m_rows[:, 2])
+        max_window = torch.max(q_rows[:, 1], m_rows[:, 1])
         overlap = time_diff < (max_window // 2)
 
         # Exclusion mask
@@ -409,65 +438,66 @@ def process_batch_gpu(
         # Keep only valid
         valid = ~exclude
 
-        q_indices = q_indices[valid]
-        m_indices = m_indices[valid]
+        q_out_indices = q_out_indices[valid]
+        m_out_indices = m_out_indices[valid]
         dists = dists[valid]
 
-    return q_indices.cpu().numpy(), m_indices.cpu().numpy(), dists.cpu().numpy()
+    return q_out_indices.cpu().numpy(), m_out_indices.cpu().numpy(), dists.cpu().numpy()
 
 
 class AllSubsequencesDataset(Dataset):
-    def __init__(self, all_subs, common_len=100):
-        # all_subs is a list of dicts with 'data' (numpy array)
-        # We assume 'data' is already rescaled to common_len if we want true cross-scale matching
-        # Or we rescale here.
-
+    def __init__(self, all_subs=None, common_len=100, data_np=None, meta_list=None):
         self.common_len = common_len
 
-        # Extract data into a tensor
-        # We assume data is already z-normalized
+        if data_np is not None and meta_list is not None:
+            # OPTIMIZED PATH: Pre-computed arrays provided
+            self.data_np = data_np
+            self.meta = meta_list
+            self.data = torch.from_numpy(self.data_np)
+        else:
+            # LEGACY PATH: List of dicts provided (High Memory)
+            # all_subs is a list of dicts with 'data' (numpy array)
+            if all_subs is None:
+                raise ValueError("Must provide either all_subs OR data_np/meta_list")
+                
+            count = len(all_subs)
+            self.data_np = np.empty((count, common_len), dtype=np.float32)
+            self.meta = []
 
-        # Pre-allocate memory for efficiency
-        count = len(all_subs)
-        self.data_np = np.empty((count, common_len), dtype=np.float32)
-        self.meta = []
+            for i, item in enumerate(all_subs):
+                d = item["data"]
+                # Ensure it is common_len
+                if len(d) != common_len:
+                    # Resample if not already done
+                    x_old = np.linspace(0, 1, len(d))
+                    x_new = np.linspace(0, 1, common_len)
+                    d = np.interp(x_new, x_old, d)
 
-        for i, item in enumerate(all_subs):
-            d = item["data"]
-            # Ensure it is common_len
-            if len(d) != common_len:
-                # Resample if not already done
-                x_old = np.linspace(0, 1, len(d))
-                x_new = np.linspace(0, 1, common_len)
-                d = np.interp(x_new, x_old, d)
+                self.data_np[i] = d
 
-            self.data_np[i] = d
-
-            self.meta.append(
-                (
-                    item.get("symbol", "UNK"),
-                    item.get("m", 0),
-                    item.get("start_idx", 0),
-                    item.get("start_date"),
-                    item.get("end_date"),
+                self.meta.append(
+                    (
+                        item.get("symbol", "UNK"),
+                        item.get("m", 0),
+                        item.get("start_idx", 0),
+                        item.get("start_date"),
+                        item.get("end_date"),
+                    )
                 )
-            )
-
-        # Create tensor from pre-allocated numpy array (zero-copy if possible)
-        self.data = torch.from_numpy(self.data_np)
+            self.data = torch.from_numpy(self.data_np)
 
         # Create meta tensors for GPU masking
         # Map symbols to integers
         unique_syms = sorted(list(set(m[0] for m in self.meta)))
         sym_map = {s: i for i, s in enumerate(unique_syms)}
 
-        meta_list = []
+        tensor_meta_list = []
         for m in self.meta:
             sym_id = sym_map[m[0]]
             # m[1] is window length, m[2] is start_idx
-            meta_list.append([sym_id, m[1], m[2]])
+            tensor_meta_list.append([sym_id, m[1], m[2]])
 
-        self.meta_tensor = torch.tensor(meta_list, dtype=torch.long)
+        self.meta_tensor = torch.tensor(tensor_meta_list, dtype=torch.long)
 
     def __len__(self):
         return len(self.data)
@@ -490,6 +520,8 @@ class MotifEngine:
         lookback: int = 20,
         min_match_count: int = 5,
         distance_threshold: float = 0.31,
+        validate_mode: bool = False,
+        dev_mode: bool = False,
     ):
         self.start_date = start_date
         self.min_pattern_gains = min_pattern_gains
@@ -502,6 +534,8 @@ class MotifEngine:
         self.lookback = lookback
         self.min_match_count = min_match_count
         self.distance_threshold = distance_threshold
+        self.validate_mode = validate_mode
+        self.dev_mode = dev_mode
 
         self.tracker = JobTracker(None, "motif_pattern_recognition")
 
@@ -518,13 +552,19 @@ class MotifEngine:
         load_dotenv(
             dotenv_path=os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
         )
+        
+        # Determine Schema
+        self.db_schema = "dev" if self.dev_mode else os.environ.get("DB_SCHEMA", "stock")
+        if self.dev_mode:
+            print(f"   >>> DEV MODE: Switching database schema to '{self.db_schema}'")
+        
         self._conn_string = CONN_STRING = (
             f"postgresql://{os.environ.get('DB_USER')}:{os.environ.get('DB_PASSWORD')}@{os.environ.get('DB_HOST')}/{os.environ.get('DB_NAME', 'stock')}"
         )
         self._engine = engine = create_engine(
             self._conn_string,
             connect_args={
-                "options": f"-c search_path={os.environ.get('DB_SCHEMA', 'stock')}"
+                "options": f"-c search_path={self.db_schema},stock,public"
             },
             pool_size=5,
             max_overflow=10,
@@ -536,22 +576,86 @@ class MotifEngine:
     def run_scan(self):
         self.tracker.start()
         try:
-            if self.motif_file:
-                if not os.path.exists(self.motif_file):
-                    msg = f"Error: Motif file '{self.motif_file}' not found. Cannot run simulation."
-                    print(msg)
-                    logger.error(msg)
-                    self.tracker.set_phase("Scan", msg)
-                    self.tracker.finish(success=False)
-                    return
+            # 1. Determine if this is a Fresh Run or a Resume/Simulation
+            # If the user didn't pass a specific --motif_file, it's a fresh run.
+            is_fresh_run = self.motif_file is None
+            
+            if is_fresh_run:
+                print(">>> Fresh Run Detected: Cleaning up old motif files...")
+                for f in ["motifs.pkl", "motifs_validated.pkl"]:
+                    if os.path.exists(f):
+                        os.remove(f)
+                        print(f"    Removed old {f}")
+            
+            # DECISION: Do we need to run Phase 1 (Discovery)?
+            # We run discovery if it's a fresh run OR if the required file doesn't exist.
+            has_motif_file = self.motif_file and os.path.exists(self.motif_file)
+            run_discovery = is_fresh_run or not has_motif_file
+            
+            if run_discovery:
+                print("\n" + "═"*80)
+                print(" PHASE 1: DISCOVERY (Finding Candidate Motifs)")
+                print("═"*80 + "\n")
+                logger.info("PHASE 1: DISCOVERY")
+                self.tracker.set_phase("1/4", "PHASE 1: DISCOVERY")
 
-                print(f"Running simulation using motifs from {self.motif_file}...")
-                logger.info(
-                    f"Running simulation using motifs from {self.motif_file}..."
+                # Store original intent
+                wants_validation = self.validate_mode
+                
+                # Configure for Discovery
+                self.validate_mode = False 
+                # (min_pattern_gains remains at default high value, e.g. 0.35)
+
+                self.init_db()
+                self.tracker.set_phase("2/4", "Fetching Symbols and Prices")
+                self.symbols = self.get_large_cap_symbols()
+                
+                # Run the Search (Self-Join)
+                self.run_distributed_motif_search()
+                # This saves 'motifs.pkl'
+                
+                # Restore intent for Phase 2
+                self.validate_mode = wants_validation
+                self.motif_file = "motifs.pkl" # We just created this
+                
+                # If user didn't want validation, we are done
+                if not self.validate_mode:
+                    self.tracker.set_phase("3/4", "Processing Motifs")
+                    results = self.process_motifs(current_window=self.lookback)
+                    self.tracker.set_phase("4/4", "Scan Complete")
+                    self.tracker.finish(success=True)
+                    return results
+            
+            # PHASE 2: VALIDATION / SIMULATION
+            if self.validate_mode:
+                print("\n" + "═"*80)
+                print(" PHASE 2: VALIDATION (Calculating True Win Rate)")
+                print("═"*80 + "\n")
+                logger.info("PHASE 2: VALIDATION")
+                self.tracker.set_phase("Scan", "PHASE 2: VALIDATION")
+                
+                # Ensure we have symbols (if we skipped discovery)
+                if not hasattr(self, 'symbols') or not self.symbols:
+                    self.init_db()
+                    self.symbols = self.get_large_cap_symbols()
+                
+                # Run the Search (Targeted: Motifs vs Full History)
+                # run_distributed_motif_search will detect validate_mode=True
+                # and automatically set min_pattern_gains = -1.0
+                self.run_distributed_motif_search()
+                
+                self.tracker.set_phase("3/4", "Processing Motifs")
+                results = self.process_motifs(
+                    process_date=self.process_date, current_window=self.lookback
                 )
-                self.tracker.set_phase(
-                    "Scan", f"Running simulation using motifs from {self.motif_file}..."
-                )
+                self.tracker.finish(success=True)
+                return results
+
+            # Fallback for Simulation Mode (just processing existing file without search)
+            # This happens if run_discovery=False and validate_mode=False
+            # e.g. python motif.py --motif_file x.pkl (Implies "Load and Process")
+            if has_motif_file and not self.validate_mode:
+                print(f"Simulation Mode: Loading {self.motif_file}...")
                 self.load_motifs(self.motif_file)
                 results = self.process_motifs(
                     process_date=self.process_date, current_window=self.lookback
@@ -559,33 +663,20 @@ class MotifEngine:
                 self.tracker.finish(success=True)
                 return results
 
-            self.tracker.set_phase("1/4", "Initializing DB")
-            self.init_db()
-
-            print("Running in LOCAL MODE (Ray Removed)")
-            logger.info("Running in LOCAL MODE (Ray Removed)")
-            self.tracker.set_phase("1/4", "Running in LOCAL MODE")
-
-            self.tracker.set_phase("2/4", "Fetching Symbols and Prices")
-            self.symbols = self.get_large_cap_symbols()
-            self.run_distributed_motif_search()
-
-            self.tracker.set_phase("3/4", "Processing Motifs")
-            results = self.process_motifs(current_window=self.lookback)
-
-            self.tracker.set_phase("4/4", "Scan Complete")
-            self.tracker.finish(success=True)
-            return results
         except Exception as e:
             logger.error(f"Scan failed: {e}")
             self.tracker.finish(success=False)
             raise
 
     def init_db(self):
-        print("Ensuring database tables exist...")
-        logger.info("Ensuring database tables exist...")
-        self.tracker.set_phase("1/4", "Ensuring database tables exist...")
+        print(f"Ensuring database tables exist in schema '{self.db_schema}'...")
+        logger.info(f"Ensuring database tables exist in schema '{self.db_schema}'...")
+        self.tracker.set_phase("1/4", f"Ensuring database tables exist in schema '{self.db_schema}'...")
         with self._engine.begin() as conn:
+            # Create Schema
+            conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {self.db_schema}"))
+            
+            # Create Tables
             conn.execute(
                 text("""
                 CREATE TABLE IF NOT EXISTS explosive_motifs (
@@ -832,6 +923,8 @@ class MotifEngine:
                     "end_date_b": mm[4],
                     "window_a": qm[1],
                     "window_b": mm[1],
+                    "normalized_subseq_a": q_sub.numpy().tolist(),
+                    "normalized_subseq_b": m_sub.numpy().tolist(),
                 }
             )
         return batch_results
@@ -859,13 +952,78 @@ class MotifEngine:
             self._conn_string, pool_size=5, max_overflow=10, pool_recycle=3600
         )
 
+        # ——————————————————————————————————————————————————————————————————————
+        # 1. SETUP VALIDATION MODE (If Enabled)
+        # ——————————————————————————————————————————————————————————————————————
+        query_numpy = None
+        query_meta_numpy = None
+        query_ds = None  # Ensure scope visibility
+        
+        if self.validate_mode:
+            print(f"\nVALIDATION MODE ENABLED: Loading motifs from {self.motif_file} as QUERIES...")
+            logger.info(f"VALIDATION MODE ENABLED: Loading motifs from {self.motif_file} as QUERIES...")
+            self.tracker.set_phase("Scan", "VALIDATION MODE ENABLED")
+            
+            # 1a. Override Gain Filter to fetch ALL history (Losers included)
+            print("   >>> OVERRIDING min_pattern_gains to -1.0 to include LOSERS for validation.")
+            self.min_pattern_gains = -1.0
+            
+            # 1b. Load Query Motifs
+            if not self.motif_file or not os.path.exists(self.motif_file):
+                 raise FileNotFoundError(f"Cannot run validation mode: Motif file {self.motif_file} not found.")
+                 
+            with open(self.motif_file, "rb") as f:
+                raw_motifs = pickle.load(f)
+            
+            print(f"   Loaded {len(raw_motifs):,} query motifs.")
+            
+            # 1c. Convert Queries to Dataset Format (Numpy) - WITH DEDUPLICATION
+            query_subs = []
+            seen_queries = set()
+            
+            for m in raw_motifs:
+                # Deduplication Key
+                sym = m["symbol_a"]
+                start = m["start_date_a"]
+                win = m["window_a_days"] if "window_a_days" in m else m["window_a"]
+                
+                if (sym, start, win) in seen_queries:
+                    continue
+                seen_queries.add((sym, start, win))
+            
+                # We validate 'normalized_subseq_a' (the pattern shape)
+                # We want to see if this shape predicts gains in general
+                d = np.array(m["normalized_subseq_a"], dtype=np.float32)
+                query_subs.append({
+                    "data": d,
+                    "symbol": sym,
+                    "m": win,
+                    "start_idx": 0,
+                    "start_date": start,
+                    "end_date": m["end_date_a"]
+                })
+            
+            print(f"   Deduplication: Reduced {len(raw_motifs):,} raw matches to {len(query_subs):,} unique patterns.")
+            
+            query_ds = AllSubsequencesDataset(query_subs, common_len=100)
+            query_numpy = query_ds.data_np
+            query_meta_numpy = query_ds.meta_tensor.numpy()
+            # Do NOT delete query_ds wrapper here if we need it later for meta lookups
+            
+            print("   Query dataset prepared.")
+
+
+        # ——————————————————————————————————————————————————————————————————————
+        # 2. FETCH CANDIDATES (The Search Space)
+        # ——————————————————————————————————————————————————————————————————————
         symbols = [s for s in self.symbols if s != "GOOG"]
 
-        print("Fetching prices for all stocks...")
-        logger.info("Fetching prices for all stocks...")
+        print("Fetching prices for all stocks (Candidates)...")
+        logger.info("Fetching prices for all stocks (Candidates)...")
         self.tracker.set_phase("2/4", "Fetching prices for all stocks")
         self.tracker.reset_processed()
         self.tracker.set_total_records(len(symbols))
+        
         prices_dict = {}
         for sym in self.tracker.get_tqdm(symbols, desc="Fetching prices"):
             try:
@@ -886,21 +1044,17 @@ class MotifEngine:
 
         if not prices_dict:
             print("No valid price data found.")
-            logger.info("No valid price data found.")
-            self.tracker.set_phase("2/4", "No valid price data found.")
             return []
 
         print(f"Fetched prices for {len(prices_dict)} stocks")
-        logger.info(f"Fetched prices for {len(prices_dict)} stocks")
-        self.tracker.set_phase("2/4", f"Fetched prices for {len(prices_dict)} stocks")
-
-        def stream_all_subsequences(prices_dict):
+        
+        # Generator for streaming extraction (Yields BATCHES per stock to save memory)
+        def stream_all_subsequences_batched(prices_dict):
             self.tracker.set_phase("2/4", "Extracting Subsequences")
             self.tracker.reset_processed()
             with self.tracker.get_tqdm(
                 total=len(prices_dict), desc="Stocks → Subs"
             ) as pbar:
-                # Local mode using ProcessPoolExecutor
                 with ProcessPoolExecutor(max_workers=os.cpu_count()) as executor:
                     future_to_sym = {
                         executor.submit(
@@ -917,165 +1071,216 @@ class MotifEngine:
                     for future in as_completed(future_to_sym):
                         try:
                             subs = future.result()
-                            for sub in subs:
-                                yield sub
+                            if subs:
+                                yield subs # Yield the whole list for this stock
                         except Exception as exc:
                             logger.error(f"Generated an exception: {exc}")
                         pbar.update(1)
 
-        all_subs = []
-        for sub in stream_all_subsequences(prices_dict):
-            all_subs.append(sub)
+        # STREAMING MEMORY OPTIMIZATION
+        # Instead of building one giant list of dicts (which crashes RAM),
+        # we build compact Numpy arrays incrementally.
+        
+        data_arrays_list = [] # List of (N_stock, 100) arrays
+        meta_list = []        # List of tuples
+        sub_cache = {}        # Dict for gains
+        
+        print("   Streaming results into compact memory structure...")
+        
+        for stock_subs in stream_all_subsequences_batched(prices_dict):
+            # 1. Update Cache
+            for sub in stock_subs:
+                sub_cache[(sub["symbol"], sub["start_idx"], sub["m"])] = sub.get("future_30d_gain")
+            
+            # 2. Extract Meta
+            # Tuple: (Symbol, Window, StartIdx, StartDate, EndDate)
+            stock_meta = [
+                (s["symbol"], s["m"], s["start_idx"], s.get("start_date"), s.get("end_date"))
+                for s in stock_subs
+            ]
+            meta_list.extend(stock_meta)
+            
+            # 3. Extract Data (float32)
+            # Stack into one block for this stock
+            stock_data = np.stack([s["data"] for s in stock_subs])
+            data_arrays_list.append(stock_data)
+            
+            # 4. FREE MEMORY
+            del stock_subs
+            # Python's GC handles the rest
 
-        if not all_subs:
+        if not data_arrays_list:
             return []
-
-        # --- MEMORY OPTIMIZATION START ---
-        # 1. Extract cache data immediately
-        sub_cache = {
-            (sub["symbol"], sub["start_idx"], sub["m"]): sub.get("future_30d_gain")
-            for sub in all_subs
-        }
-
-        # 2. Create Dataset (converts list-of-dicts to compact Tensors)
-        dataset = AllSubsequencesDataset(all_subs, common_len=100)
-
-        # 3. AGGRESSIVELY FREE MEMORY
-        del all_subs
+            
+        # Concatenate all stock blocks into one giant array
+        data_numpy = np.concatenate(data_arrays_list)
+        
+        # Free intermediate list
+        del data_arrays_list
         del prices_dict
         import gc
-
         gc.collect()
-        print("   Memory cleanup: Freed raw subsequence lists.")
-        logger.info("   Memory cleanup: Freed raw subsequence lists.")
-        self.tracker.set_phase(
-            "Scan", "   Memory cleanup: Freed raw subsequence lists."
-        )
+        
+        print("   Memory cleanup: Freed raw lists. Creating Dataset...")
+
+        # Create Dataset using pre-computed arrays
+        dataset = AllSubsequencesDataset(data_np=data_numpy, meta_list=meta_list)
+        
         # --- MEMORY OPTIMIZATION END ---
 
-        # loader = DataLoader(dataset, batch_size=2048, shuffle=False, num_workers=0)
-
-        # 4. Use Zero-Copy (Local)
-        # In local mode, we just keep references to the numpy arrays
-        data_numpy = dataset.data_np
+        # Candidate Data (Zero-Copy)
+        # dataset.data_np IS data_numpy (same reference)
         meta_tensor_numpy = dataset.meta_tensor.numpy()
 
-        # --- MEMORY OPTIMIZATION START ---
-        # We no longer need the Torch tensors in the driver process.
         del dataset.data
         del dataset.meta_tensor
         gc.collect()
-        print("   Memory cleanup: Freed driver tensors.")
-        logger.info("   Memory cleanup: Freed driver tensors.")
-        self.tracker.set_phase("2/4", "   Memory cleanup: Freed driver tensors.")
-        # --- MEMORY OPTIMIZATION END ---
+        
+        total_candidates = len(data_numpy)
+        print(f"   Total Candidate Subsequences: {total_candidates:,}")
 
-        total = len(dataset.data_np)
-
-        def estimate_max_batch_size(total_subs, vram_mb=8000):
-            """
-            Estimate max batch size to fit in VRAM.
-            """
-            chunk_size = 4096  # Matches process_batch_gpu chunk_size
-            full_data_mb = total_subs * 100 * 4 / 1e6  # float32
-            overhead_mb = 500
-            available_mb = vram_mb - overhead_mb - full_data_mb
-            if available_mb <= 0 or total_subs == 0:
-                return 1000
-            # Considere dist matrix (float32) + indices (int64) + mask overhead
-            # approx 32 bytes per interaction
-            max_batch = available_mb * 1e6 / (chunk_size * 32)
-            return max(1, int(max_batch))
-
-        # 1. Extrapolate based on dataset size
-        # Adjusted to 15k for balance between speed and stability (was 30k)
-        target_items_per_batch = 15000
-        n_batches = int(total / target_items_per_batch)
-
-        # 2. Clamp between 10 and 300
-        n_batches = max(10, min(n_batches, 300))
-
-        # 3. Safety Check: Ensure we don't OOM on 8GB cards
-        full_data_mb = total * 100 * 4 / 1e6
-        overhead_mb = 500
-        available_for_batch = 7500 - full_data_mb - overhead_mb  # Target 7.5GB
-
-        if available_for_batch > 0:
-            chunk_size = 4096 # Matches process_batch_gpu
-            bytes_per_interaction = 32
-            max_safe_batch = int(
-                available_for_batch * 1e6 / (chunk_size * bytes_per_interaction)
-            )
-
-            current_batch_size = total // n_batches
-            if current_batch_size > max_safe_batch:
-                n_batches = int(total / max_safe_batch) + 1
-                print(
-                    f"   Notice: Increased batches to {n_batches} to prevent VRAM OOM (Batch size: {total // n_batches})"
-                )
-                logger.info(
-                    f"   Notice: Increased batches to {n_batches} to prevent VRAM OOM (Batch size: {total // n_batches})"
-                )
-                self.tracker.set_phase(
-                    "Scan",
-                    f"   Notice: Increased batches to {n_batches} to prevent VRAM OOM (Batch size: {total // n_batches})",
-                )
-
-        batch_size = (total + n_batches - 1) // n_batches
+        # ——————————————————————————————————————————————————————————————————————
+        # 3. CONFIGURE BATCHING
+        # ——————————————————————————————————————————————————————————————————————
+        
+        # If Discovery Mode: Queries = Candidates (Self-Join)
+        # If Validation Mode: Queries = Loaded Motifs
+        
+        if self.validate_mode:
+            queries_source = query_numpy
+            queries_meta = query_meta_numpy
+            # We can use larger batches for queries since they are distinct from the massive candidate set
+            # BUT smaller batches give better progress visibility (approx 71 batches for 35k queries)
+            batch_size = 500 
+        else:
+            queries_source = data_numpy # Self-join
+            queries_meta = meta_tensor_numpy
+            # Adaptive batch sizing for N^2 safety
+            target_items_per_batch = 15000
+            n_batches = int(total_candidates / target_items_per_batch)
+            n_batches = max(10, min(n_batches, 300))
+            batch_size = (total_candidates + n_batches - 1) // n_batches
+        
+        total_queries = len(queries_source)
         batch_ranges = [
-            (i, min(i + batch_size, total)) for i in range(0, total, batch_size)
+            (i, min(i + batch_size, total_queries)) for i in range(0, total_queries, batch_size)
         ]
 
-        print(f"Launching motif search ...")
-        logger.info(f"Launching motif search ...")
-        self.tracker.set_phase("2/4", "Launching motif search")
-
-        motifs = []
+        print(f"Launching motif search ({'VALIDATION' if self.validate_mode else 'DISCOVERY'})...")
+        print(f"   Queries: {total_queries:,}")
+        print(f"   Candidates: {total_candidates:,}")
+        print(f"   Batches: {len(batch_ranges)}")
+        
         all_motifs = []
-
-        # Local Mode execution
-        print(f"   Running {len(batch_ranges)} batches locally on GPU...")
-        logger.info(f"   Running {len(batch_ranges)} batches locally on GPU...")
-        self.tracker.set_phase(
-            "2/4",
-            f"Running {len(batch_ranges)} batches locally",
-        )
         self.tracker.reset_processed()
 
+        # ——————————————————————————————————————————————————————————————————————
+        # 4. EXECUTE SEARCH
+        # ——————————————————————————————————————————————————————————————————————
         with self.tracker.get_tqdm(
             total=len(batch_ranges),
-            desc="GPU Batches (Local)",
+            desc="GPU Batches",
             bar_format="{l_bar}{bar} | {n_fmt}/{total_fmt} [{elapsed}<{remaining}, {rate_fmt}{postfix}]",
         ) as pbar:
             for start, end in batch_ranges:
-                q_idxs, m_idxs, d_vals = process_batch_gpu(
-                    data_numpy, meta_tensor_numpy, start, end
+                
+                # Get the query batch
+                q_batch = queries_source[start:end]
+                q_indices_global = np.arange(start, end) # Indices relative to the Query Source
+                
+                # If Validation Mode, q_indices_global corresponds to the loaded motifs list indices
+                # If Discovery Mode, q_indices_global corresponds to data_numpy indices
+                
+                # Process Batch
+                # Note: We pass the FULL candidate set (data_numpy)
+                q_out_idxs, m_out_idxs, d_vals = process_batch_gpu(
+                    q_batch, 
+                    q_indices_global,
+                    data_numpy,
+                    meta_tensor_numpy,
+                    query_meta_tensor=queries_meta, # Explicitly pass query meta
+                    distance_threshold=self.distance_threshold
                 )
-                batch_results = self._process_batch_results(
-                    q_idxs, m_idxs, d_vals, dataset, sub_cache
-                )
-                all_motifs.extend(batch_results)
+                
+                # Process Results
+                # We need to reconstruct the result dicts
+                # For this helper, we need a 'dataset' object that has .data_np and .meta
+                # Since we deleted dataset.data/meta, we can't use the helper directly unmodified
+                # UNLESS we re-wrap, or modify the helper.
+                # Let's modify the helper logic inline or wrap temporarily.
+                
+                # Actually, the helper uses `dataset.data_np` and `dataset.meta`.
+                # `dataset` object still exists, and `dataset.data_np` exists.
+                # `dataset.meta` (list) exists.
+                # So we can use `dataset` for the CANDIDATES.
+                
+                # BUT for QUERIES in Validation Mode, we need the query dataset.
+                
+                if self.validate_mode:
+                    # q_out_idxs are indices into query_ds
+                    # m_out_idxs are indices into dataset (candidates)
+                    
+                    # Manual result construction for validation to handle separate datasets
+                    for k in range(len(q_out_idxs)):
+                        q_idx = int(q_out_idxs[k])
+                        m_idx = int(m_out_idxs[k])
+                        d = float(d_vals[k])
+                        
+                        # Validation: We generally trust the query direction (it's a motif)
+                        # But check direction match just in case
+                        
+                        qm = query_ds.meta[q_idx]
+                        mm = dataset.meta[m_idx]
+                        
+                        qkey = (qm[0], qm[2], qm[1])
+                        mkey = (mm[0], mm[2], mm[1])
+                        
+                        all_motifs.append({
+                            "distance": d,
+                            "query_meta": qm,
+                            "match_meta": mm,
+                            "symbol_a": qm[0],
+                            "symbol_b": mm[0],
+                            # For query, gain is known from original file or cache?
+                            # Actually, query_ds doesn't have the gain cache.
+                            # We can set it to 0.0 or pass it through if we kept it.
+                            "future_30d_gain_a": 0.0, # Placeholder for query gain (known winner usually)
+                            "future_30d_gain_b": float(sub_cache.get(mkey, 0.0)), # THE TRUTH (Winner or Loser)
+                            "start_date_a": qm[3],
+                            "end_date_a": qm[4],
+                            "start_date_b": mm[3],
+                            "end_date_b": mm[4],
+                            "window_a": qm[1],
+                            "window_b": mm[1],
+                        })
+                        
+                else:
+                    # Discovery Mode (Self-Join)
+                    # Use existing helper
+                    batch_results = self._process_batch_results(
+                        q_out_idxs, m_out_idxs, d_vals, dataset, sub_cache
+                    )
+                    all_motifs.extend(batch_results)
+                    
                 pbar.update(1)
 
         # --- MEMORY OPTIMIZATION START ---
-        # We are done with the dataset and cache.
         del dataset
         del sub_cache
+        if self.validate_mode:
+            del query_numpy
+            del query_meta_numpy
+            
         gc.collect()
-        print("   Memory cleanup: Freed dataset and cache.")
-        logger.info("   Memory cleanup: Freed dataset and cache.")
-        self.tracker.set_phase("2/4", "   Memory cleanup: Freed dataset and cache.")
+        print("   Memory cleanup: Freed datasets.")
         # --- MEMORY OPTIMIZATION END ---
 
-        print(f"   Found {len(all_motifs):,} high-quality explosive motifs!")
-        logger.info(f"   Found {len(all_motifs):,} high-quality explosive motifs!")
-        self.tracker.set_phase(
-            "Scan", f"   Found {len(all_motifs):,} high-quality explosive motifs!"
-        )
+        print(f"   Found {len(all_motifs):,} matches!")
         self.motifs = all_motifs
 
-        # Auto-save motifs for later re-processing
-        self.save_motifs("motifs.pkl")
+        # Auto-save motifs
+        save_file = "motifs_validated.pkl" if self.validate_mode else "motifs.pkl"
+        self.save_motifs(save_file)
 
         return all_motifs
 
@@ -1220,8 +1425,14 @@ class MotifEngine:
         cond_live_b = (df["is_live_b"]) & (df["future_30d_gain_a"] >= bg)
 
         # Rows to save to explosive_motifs (Historical DB)
-        # Any pair that forms a valid motif (either purely historical or live-historical)
-        mask_save = cond_hist | cond_live_a | cond_live_b
+        if self.validate_mode:
+            # VALIDATION MODE: Save EVERYTHING (Winners & Losers)
+            # We want to see the failures to calculate the true Win Rate.
+            mask_save = pd.Series(True, index=df.index)
+        else:
+            # DISCOVERY MODE: Only save the winners (Optimization)
+            mask_save = cond_hist | cond_live_a | cond_live_b
+        
         df_save = df[mask_save].copy()
 
         # Add discovered_at in CST
@@ -1481,6 +1692,18 @@ if __name__ == "__main__":
         default=True,
         help="Prints banner for CLI application running",
     )
+    parser.add_argument(
+        "--validate",
+        action="store_true",
+        default=False,
+        help="Run in Validation Mode: Checks provided motifs against FULL history (including losers) to fix survivorship bias.",
+    )
+    parser.add_argument(
+        "--dev",
+        action="store_true",
+        default=False,
+        help="Run in DEV Mode: Uses 'dev' schema in database to avoid messing up production.",
+    )
 
     args = parser.parse_args()
 
@@ -1499,5 +1722,7 @@ if __name__ == "__main__":
         lookback=args.lookback,
         min_match_count=args.min_match_count,
         distance_threshold=args.distance_threshold,
+        validate_mode=args.validate,
+        dev_mode=args.dev,
     )
     engine.run_scan()
