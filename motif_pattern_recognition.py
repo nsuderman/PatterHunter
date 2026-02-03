@@ -553,13 +553,29 @@ class MotifEngine:
             query_ds = AllSubsequencesDataset(query_subs, common_len=100)
             query_numpy, query_meta_numpy = query_ds.data_np, query_ds.meta_tensor.numpy()
 
+        # ——————————————————————————————————————————————————————————————————————
+        # 2. BATCHED MARKET SEARCH (Prevents System RAM OOM)
+        # ——————————————————————————————————————————————————————————————————————
         symbols_to_process = [s for s in self.symbols if s != "GOOG"]
-        stock_batch_size = 600 
+        
+        # DYNAMIC BATCHING:
+        # Discovery: Use large batches (or all) because only 'Winners' are loaded (~1.2M records)
+        # Validation: Use small batches because 'Everything' is loaded (~38M records)
+        stock_batch_size = 600 if self.validate_mode else 5000 
+        
         first_flush, all_symbols_results = True, []
         symbol_batches = [symbols_to_process[i:i + stock_batch_size] for i in range(0, len(symbols_to_process), stock_batch_size)]
         
+        if not self.validate_mode:
+            print(f"Starting Discovery (Global Search: {len(symbols_to_process)} stocks)...")
+        else:
+            print(f"Starting Batched Validation ({len(symbol_batches)} market chunks)...")
+
         for batch_idx, current_symbols in enumerate(symbol_batches):
-            print(f"\n>>> PROCESSING MARKET CHUNK {batch_idx+1}/{len(symbol_batches)} ({len(current_symbols)} stocks)")
+            if self.validate_mode:
+                print(f"\n>>> PROCESSING MARKET CHUNK {batch_idx+1}/{len(symbol_batches)} ({len(current_symbols)} stocks)")
+            
+            # 2a. Fetch Prices for this batch
             prices_dict = {}
             for sym in current_symbols:
                 try:
@@ -693,11 +709,11 @@ class MotifEngine:
             df_db = df_save.drop(columns=["query_meta", "match_meta", "pair_sig", "normalized_subseq_a", "normalized_subseq_b", "days_a_old", "days_b_old", "is_live_a", "is_live_b"], errors="ignore")
             if process_date is None: self.fast_to_sql(df_db, "explosive_motifs")
 
-        print("\n" + "═"*80 + "\n QUALIFIED MOTIF REPORT (Win Rate > 50%, Avg Return > 10%)\n" + "═"*80)
+        print("\n" + "═"*80 + "\n QUALIFIED MOTIF REPORT (Win Rate > 50%, Avg Return > 5%)\n" + "═"*80)
         report_query = f"""
             SELECT symbol_a as symbol, start_date_a as date, window_a_days as window, count(*) as match_count, avg(future_30d_gain_b) * 100 as avg_return_pct,
             (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) * 100 as win_rate_pct
-            FROM explosive_motifs GROUP BY 1, 2, 3 HAVING avg(future_30d_gain_b) > 0.10 AND (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) > 0.5
+            FROM explosive_motifs GROUP BY 1, 2, 3 HAVING avg(future_30d_gain_b) > 0.05 AND (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) > 0.5
             ORDER BY win_rate_pct DESC, avg_return_pct DESC LIMIT 50;
         """
         try:
