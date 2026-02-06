@@ -428,7 +428,7 @@ class MotifEngine:
         motif_file: str | None = None,
         process_date: str | None = None,
         lookback: int = 20,
-        min_match_count: int = 5,
+        min_match_count: int = 3,
         distance_threshold: float = 0.31,
         validate_mode: bool = False,
         dev_mode: bool = False,
@@ -744,15 +744,15 @@ def print_banner():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Motif Pattern Recognition Engine")
     parser.add_argument("--start_date", type=str, default="2010-01-01")
-    parser.add_argument("--min_pattern_gains", type=float, default=0.35)
+    parser.add_argument("--min_pattern_gains", type=float, default=0.30)
     parser.add_argument("--max_pattern_gains", type=float, default=3.0)
-    parser.add_argument("--break_out_gains", type=float, default=0.35)
+    parser.add_argument("--break_out_gains", type=float, default=0.30)
     parser.add_argument("--stock_limit", type=int, default=5000)
     parser.add_argument("--windows", nargs="+", type=int, default=[30, 45, 60, 75, 90])
     parser.add_argument("--motif_file", type=str, default=None)
     parser.add_argument("--process_date", type=str, default=None)
     parser.add_argument("--lookback", type=int, default=20)
-    parser.add_argument("--min_match_count", type=int, default=5)
+    parser.add_argument("--min_match_count", type=int, default=3)
     parser.add_argument("--distance_threshold", type=float, default=0.31)
     parser.add_argument("--include_banner", action="store_true", dest="include_banner", default=True)
     parser.add_argument("--validate", action="store_true", default=False)
