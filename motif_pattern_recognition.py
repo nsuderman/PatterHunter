@@ -91,7 +91,7 @@ def extract_subsequences(price_series, windows, common_len=None, dates=None):
         if len(data_tensor) < m:
             continue
 
-        subs = data_tensor.unfold(0, m, 5)
+        subs = data_tensor.unfold(0, m, 2)
         subs_np = subs.numpy()
         subs_detrended = np.array([detrend(sub) for sub in subs_np])
         subs_norm = z_normalize(subs_detrended)
