@@ -142,7 +142,7 @@ def is_strong_upward_move(
         m = sub["m"]
         end_idx = start_idx + m - 1
 
-        if end_idx + gain_days < total_len:
+        if (dt.now().date() - pd.to_datetime(sub["end_date"]).date()).days < gain_days:
             future_ret = np.sum(returns[end_idx + 1 : end_idx + gain_days + 1])
             gain = np.exp(future_ret) - 1
 
