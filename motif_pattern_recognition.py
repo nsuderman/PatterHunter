@@ -91,7 +91,7 @@ def extract_subsequences(price_series, windows, common_len=None, dates=None):
         if len(data_tensor) < m:
             continue
 
-        subs = data_tensor.unfold(0, m, 2)
+        subs = data_tensor.unfold(0, m, 3)
         subs_np = subs.numpy()
         subs_detrended = np.array([detrend(sub) for sub in subs_np])
         subs_norm = z_normalize(subs_detrended)
@@ -755,7 +755,7 @@ if __name__ == "__main__":
     parser.add_argument("--process_date", type=str, default=None)
     parser.add_argument("--lookback", type=int, default=20)
     parser.add_argument("--min_match_count", type=int, default=3)
-    parser.add_argument("--distance_threshold", type=float, default=0.35)
+    parser.add_argument("--distance_threshold", type=float, default=0.31)
     parser.add_argument("--include_banner", action="store_true", dest="include_banner", default=True)
     parser.add_argument("--validate", action="store_true", default=False)
     parser.add_argument("--dev", action="store_true", default=False)
