@@ -175,6 +175,7 @@ class MotifEngine:
         self._engine = create_engine(self._conn_string, connect_args={"options": f"-c search_path={self.db_schema},stock,public"}, pool_size=5, max_overflow=10)
 
     def run_scan(self):
+        print("DEBUG: Starting tracker...")
         self.tracker.start()
         try:
             if self.motif_file is None: 
