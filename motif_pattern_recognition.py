@@ -429,8 +429,8 @@ class MotifEngine:
         motif_file: str | None = None,
         process_date: str | None = None,
         lookback: int = 20,
-        min_match_count: int = 5,
-        distance_threshold: float = 0.31,
+        min_match_count: int = 4,
+        distance_threshold: float = 0.32,
         validate_mode: bool = False,
         dev_mode: bool = False,
     ):
@@ -759,8 +759,8 @@ if __name__ == "__main__":
     parser.add_argument("--motif_file", type=str, default=None)
     parser.add_argument("--process_date", type=str, default=None)
     parser.add_argument("--lookback", type=int, default=20)
-    parser.add_argument("--min_match_count", type=int, default=5)
-    parser.add_argument("--distance_threshold", type=float, default=0.31)
+    parser.add_argument("--min_match_count", type=int, default=4)
+    parser.add_argument("--distance_threshold", type=float, default=0.32)
     parser.add_argument("--include_banner", action="store_true", dest="include_banner", default=True)
     parser.add_argument("--validate", action="store_true", default=False)
     parser.add_argument("--dev", action="store_true", default=False)
