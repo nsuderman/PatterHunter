@@ -607,7 +607,7 @@ class MotifEngine:
                 queries_source, queries_meta, search_batch_size = query_numpy, query_meta_numpy, 500
             else:
                 queries_source, queries_meta = data_numpy, meta_tensor_numpy
-                search_batch_size = min(15000, (len(data_numpy) + 81) // 82)
+                search_batch_size = 20000
 
             def flush_local(results_list):
                 nonlocal first_flush
@@ -744,16 +744,16 @@ def print_banner():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Motif Pattern Recognition Engine")
     parser.add_argument("--start_date", type=str, default="2010-01-01")
-    parser.add_argument("--min_pattern_gains", type=float, default=0.15)
+    parser.add_argument("--min_pattern_gains", type=float, default=0.20)
     parser.add_argument("--max_pattern_gains", type=float, default=3.0)
-    parser.add_argument("--break_out_gains", type=float, default=0.15)
+    parser.add_argument("--break_out_gains", type=float, default=0.20)
     parser.add_argument("--stock_limit", type=int, default=5000)
     parser.add_argument("--windows", nargs="+", type=int, default=[30, 45, 60, 75, 90])
     parser.add_argument("--motif_file", type=str, default=None)
     parser.add_argument("--process_date", type=str, default=None)
     parser.add_argument("--lookback", type=int, default=20)
     parser.add_argument("--min_match_count", type=int, default=3)
-    parser.add_argument("--distance_threshold", type=float, default=0.31)
+    parser.add_argument("--distance_threshold", type=float, default=0.30)
     parser.add_argument("--include_banner", action="store_true", dest="include_banner", default=True)
     parser.add_argument("--validate", action="store_true", default=False)
     parser.add_argument("--dev", action="store_true", default=False)
