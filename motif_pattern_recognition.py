@@ -744,9 +744,9 @@ def print_banner():
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Motif Pattern Recognition Engine")
     parser.add_argument("--start_date", type=str, default="2010-01-01")
-    parser.add_argument("--min_pattern_gains", type=float, default=0.30)
+    parser.add_argument("--min_pattern_gains", type=float, default=0.15)
     parser.add_argument("--max_pattern_gains", type=float, default=3.0)
-    parser.add_argument("--break_out_gains", type=float, default=0.30)
+    parser.add_argument("--break_out_gains", type=float, default=0.15)
     parser.add_argument("--stock_limit", type=int, default=5000)
     parser.add_argument("--windows", nargs="+", type=int, default=[30, 45, 60, 75, 90])
     parser.add_argument("--motif_file", type=str, default=None)
