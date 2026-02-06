@@ -123,7 +123,7 @@ def compute_batch_matches_radius(query_batch, candidate_batch, query_indices, ca
         if q_sym is not None and cand_meta_tensor is not None:
             c_chunk_meta = cand_meta_tensor[i : i + cand_chunk.shape[0]]
             c_sym, c_start = c_chunk_meta[:, 0].unsqueeze(0), c_chunk_meta[:, 2].unsqueeze(0)
-            exclusion_mask = (q_sym == c_sym) \& (torch.abs(q_start - c_start) < (q_len // 2))
+            exclusion_mask = (q_sym == c_sym) & (torch.abs(q_start - c_start) < (q_len // 2))
             dists[exclusion_mask] = float('inf')
         valid_mask = dists < threshold
         match_idxs = valid_mask.nonzero()
