@@ -598,7 +598,7 @@ class MotifEngine:
             if not prices_dict: continue
 
             def stream_local(p_dict):
-                with ProcessPoolExecutor(max_workers=os.cpu_count()) as ex:
+                with ProcessPoolExecutor(max_workers=4) as ex:
                     futures = {ex.submit(extract_strong_moves_only, sym, p_dict[sym][0], p_dict[sym][1], self.windows, self.min_pattern_gains, self.max_pattern_gains): sym for sym in p_dict}
                     for f in as_completed(futures):
                         res = f.result()
