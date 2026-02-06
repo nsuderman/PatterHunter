@@ -176,7 +176,7 @@ def compute_batch_distances_masked(
     cand_indices_start,
     query_meta_tensor=None,
     cand_meta_tensor=None,
-    chunk_size=32768,
+    chunk_size=16384,
 ):
     """
     Computes 1-NN distance, masking self-matches (i == j) AND trivial matches (exclusion zone).
@@ -239,7 +239,7 @@ def compute_batch_matches_radius(
     cand_indices_start,
     query_meta_tensor=None,
     cand_meta_tensor=None,
-    chunk_size=32768,
+    chunk_size=16384,
     threshold=0.45,
 ):
     """
@@ -350,7 +350,7 @@ def process_batch_gpu(
         q_chunk_indices, m_chunk_indices, dists_chunk = compute_batch_matches_radius(
             queries, cand_chunk, q_indices, start_cand, # Global start index for this chunk
             query_meta_tensor=q_meta, cand_meta_tensor=cand_meta_chunk,
-            chunk_size=32768, # Internal inner-chunk batching
+            chunk_size=16384, # Internal inner-chunk batching
             threshold=distance_threshold,
         )
 
@@ -607,7 +607,7 @@ class MotifEngine:
                 queries_source, queries_meta, search_batch_size = query_numpy, query_meta_numpy, 500
             else:
                 queries_source, queries_meta = data_numpy, meta_tensor_numpy
-                search_batch_size = 20000
+                search_batch_size = 10000
 
             def flush_local(results_list):
                 nonlocal first_flush
