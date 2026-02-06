@@ -162,7 +162,7 @@ def extract_strong_moves_only(
     prices = np.array(prices_list, dtype=np.float64)
     dates = np.array(dates_list)
 
-    subs = extract_subsequences(prices, windows, common_len=100, dates=dates)
+    subs = extract_subsequences(prices, windows, common_len=64, dates=dates)
     for s in subs:
         s["symbol"] = symbol
     strong = is_strong_upward_move(subs, prices, min_pattern_gains, max_pattern_gains)
@@ -331,6 +331,8 @@ def process_batch_gpu(
     Optimized for massive candidate sets that exceed VRAM.
     """
     device = "cuda" if torch.cuda.is_available() else "cpu"
+    torch.cuda.empty_cache()
+    gc.collect()
     
     queries = torch.tensor(query_batch_cpu, device=device)
     q_indices = torch.tensor(query_indices, device=device)
@@ -381,7 +383,7 @@ def process_batch_gpu(
 
 
 class AllSubsequencesDataset(Dataset):
-    def __init__(self, all_subs=None, common_len=100, data_np=None, meta_list=None):
+    def __init__(self, all_subs=None, common_len=64, data_np=None, meta_list=None):
         self.common_len = common_len
 
         if data_np is not None and meta_list is not None:
@@ -550,7 +552,7 @@ class MotifEngine:
                 seen_queries.add((sym, start, win))
                 query_subs.append({"data": np.array(m["normalized_subseq_a"], dtype=np.float32), "symbol": sym, "m": win, "start_idx": real_start_idx, "start_date": start, "end_date": m["end_date_a"]})
             print(f"   Deduplication: Reduced {len(raw_motifs):,} to {len(query_subs):,} patterns.")
-            query_ds = AllSubsequencesDataset(query_subs, common_len=100)
+            query_ds = AllSubsequencesDataset(query_subs, common_len=64)
             query_numpy, query_meta_numpy = query_ds.data_np, query_ds.meta_tensor.numpy()
 
         # ——————————————————————————————————————————————————————————————————————
@@ -607,7 +609,7 @@ class MotifEngine:
                 queries_source, queries_meta, search_batch_size = query_numpy, query_meta_numpy, 500
             else:
                 queries_source, queries_meta = data_numpy, meta_tensor_numpy
-                search_batch_size = 10000
+                search_batch_size = 30000
 
             def flush_local(results_list):
                 nonlocal first_flush
