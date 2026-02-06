@@ -324,7 +324,7 @@ def process_batch_gpu(
     candidate_meta_tensor,
     query_meta_tensor=None,
     distance_threshold=0.35,
-    max_cand_vram_chunk=2000000, # Approx 800MB per chunk for 100-len float32
+    max_cand_vram_chunk=500000, # Approx 800MB per chunk for 100-len float32
 ):
     """
     Standalone function to process a batch on GPU.
