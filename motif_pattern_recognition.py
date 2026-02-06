@@ -164,7 +164,7 @@ class AllSubsequencesDataset(Dataset):
     def __getitem__(self, idx): return torch.from_numpy(self.data_np[idx]), idx
 
 class MotifEngine:
-    def __init__(self, start_date='2010-01-01', min_pattern_gains=0.10, max_pattern_gains=3.0, break_out_gains=0.10, stock_limit=5000, windows=[30, 45, 60, 75, 90], motif_file=None, process_date=None, lookback=20, min_match_count=2, distance_threshold=0.31, validate_mode=False, dev_mode=False):
+    def __init__(self, start_date='2010-01-01', min_pattern_gains=0.15, max_pattern_gains=3.0, break_out_gains=0.15, stock_limit=5000, windows=[30, 45, 60, 75, 90], motif_file=None, process_date=None, lookback=20, min_match_count=2, distance_threshold=0.31, validate_mode=False, dev_mode=False):
         self.start_date, self.min_pattern_gains, self.max_pattern_gains, self.break_out_gains, self.stock_limit, self.windows, self.motif_file, self.process_date, self.lookback, self.min_match_count, self.distance_threshold, self.validate_mode, self.dev_mode = start_date, min_pattern_gains, max_pattern_gains, break_out_gains, stock_limit, windows, motif_file, process_date, lookback, min_match_count, distance_threshold, validate_mode, dev_mode
         self.tracker = JobTracker(None, 'motif_pattern_recognition')
         if self.process_date and not motif_file: self.motif_file = 'motifs.pkl'
