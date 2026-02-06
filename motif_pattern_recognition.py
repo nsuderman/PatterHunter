@@ -577,15 +577,24 @@ class MotifEngine:
             if self.validate_mode:
                 print(f"\n>>> PROCESSING MARKET CHUNK {batch_idx+1}/{len(symbol_batches)} ({len(current_symbols)} stocks)")
             
-            # 2a. Fetch Prices for this batch
+            # 2a. Parallel Fetch Prices for this batch
             prices_dict = {}
-            for sym in current_symbols:
+            def fetch_single_symbol(s):
                 try:
-                    sql = f"SELECT date, adj_close as close FROM stock.prices_daily WHERE symbol = '{sym}' AND date >= '{self.start_date}' ORDER BY date"
+                    sql = f"SELECT date, adj_close as close FROM stock.prices_daily WHERE symbol = '{s}' AND date >= '{self.start_date}' ORDER BY date"
                     with engine.connect() as conn:
-                        df = pd.read_sql(sql, conn)
-                        if len(df) >= 300: prices_dict[sym] = (df["close"].values.astype(np.float64).tolist(), df["date"].values.tolist())
+                        df_p = pd.read_sql(sql, conn)
+                        if len(df_p) >= 300:
+                            return s, (df_p["close"].values.astype(np.float64).tolist(), df_p["date"].values.tolist())
                 except Exception: pass
+                return None
+
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=10) as executor:
+                results = list(executor.map(fetch_single_symbol, current_symbols))
+                for res in results:
+                    if res: prices_dict[res[0]] = res[1]
+            
             if not prices_dict: continue
 
             def stream_local(p_dict):
