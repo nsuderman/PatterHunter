@@ -607,7 +607,7 @@ class MotifEngine:
                 queries_source, queries_meta, search_batch_size = query_numpy, query_meta_numpy, 500
             else:
                 queries_source, queries_meta = data_numpy, meta_tensor_numpy
-                search_batch_size = (len(data_numpy) + 81) // 82
+                search_batch_size = min(5000, (len(data_numpy) + 81) // 82)
 
             def flush_local(results_list):
                 nonlocal first_flush
