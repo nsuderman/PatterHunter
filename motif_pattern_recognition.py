@@ -175,33 +175,52 @@ class MotifEngine:
         self._engine = create_engine(self._conn_string, connect_args={"options": f"-c search_path={self.db_schema},stock,public"}, pool_size=5, max_overflow=10)
 
     def run_scan(self):
-        print("DEBUG: Starting tracker...")
         self.tracker.start()
         try:
             if self.motif_file is None: 
                 for f in ["motifs.pkl", "motifs_validated.pkl"]: 
                     if os.path.exists(f): os.remove(f)
+            
             run_discovery = self.motif_file is None or not os.path.exists(self.motif_file)
+            
             if run_discovery:
                 print("\n" + "═"*80 + "\n PHASE 1: DISCOVERY (Finding Candidate Motifs)\n" + "═"*80 + "\n")
-                wv, self.validate_mode = self.validate_mode, False; self.init_db(); self.symbols = self.get_large_cap_symbols(); self.run_distributed_motif_search(); self.validate_mode = wv; self.motif_file = "motifs.pkl"
-                if not self.validate_mode: return self.process_motifs(current_window=self.lookback)
+                original_validate = self.validate_mode
+                self.validate_mode = False
+                self.init_db()
+                self.symbols = self.get_large_cap_symbols()
+                self.run_distributed_motif_search()
+                self.validate_mode = original_validate
+                self.motif_file = "motifs.pkl"
+                if not self.validate_mode:
+                    return self.process_motifs(current_window=self.lookback)
+            
             if self.validate_mode:
                 print("\n" + "═"*80 + "\n PHASE 2: VALIDATION (Calculating True Win Rate)\n" + "═"*80 + "\n")
-                if not hasattr(self, "symbols"): self.init_db(); self.symbols = self.get_large_cap_symbols()
-                self.run_distributed_motif_search(); return self.process_motifs(process_date=self.process_date, current_window=self.lookback)
-        except Exception as e: logger.error(f"Scan failed: {e}"); self.tracker.finish(success=False); raise
+                if not hasattr(self, "symbols") or not self.symbols:
+                    self.init_db()
+                    self.symbols = self.get_large_cap_symbols()
+                self.run_distributed_motif_search()
+                return self.process_motifs(process_date=self.process_date, current_window=self.lookback)
+
+        except Exception as e:
+            logger.error(f"Scan failed: {e}")
+            self.tracker.finish(success=False)
+            raise
 
     def init_db(self):
+        print("DEBUG: Initializing DB...")
         with self._engine.begin() as conn:
             conn.execute(text(f"CREATE SCHEMA IF NOT EXISTS {self.db_schema}"))
             conn.execute(text("CREATE TABLE IF NOT EXISTS explosive_motifs (id BIGSERIAL PRIMARY KEY, symbol_a TEXT NOT NULL, window_a_days INTEGER NOT NULL, start_date_a DATE NOT NULL, end_date_a DATE NOT NULL, symbol_b TEXT NOT NULL, window_b_days INTEGER NOT NULL, start_date_b DATE NOT NULL, end_date_b DATE NOT NULL, dtw_distance FLOAT NOT NULL, future_30d_gain_a FLOAT NOT NULL, future_30d_gain_b FLOAT NOT NULL, discovered_at TIMESTAMP, pattern_a_id TEXT, pattern_b_id TEXT, CONSTRAINT unique_pair UNIQUE(symbol_a, start_date_a, symbol_b, start_date_b));"))
 
     def get_large_cap_symbols(self):
+        print("DEBUG: Fetching symbols...")
         query = "SELECT symbol FROM stock.symbols_info WHERE market_cap > 1000000000 AND quote_type = 'EQUITY' ORDER BY market_cap DESC LIMIT " + str(self.stock_limit)
         with self._engine.connect() as conn: return pd.read_sql(query, conn)["symbol"].tolist()
 
     def run_distributed_motif_search(self):
+        print("DEBUG: Starting search...")
         if self.validate_mode:
             self.min_pattern_gains = -1.0
             with open(self.motif_file, "rb") as f: raw = pickle.load(f)
@@ -214,6 +233,7 @@ class MotifEngine:
         stocks = [s for s in self.symbols if s != "GOOG"]; batch_size = 100
         first_flush, all_res = True, []
         for b_idx, curr_syms in enumerate([stocks[i:i+batch_size] for i in range(0, len(stocks), batch_size)]):
+            print(f"DEBUG: Processing batch {b_idx+1} ({len(curr_syms)} symbols)...")
             sql = "SELECT symbol, date, adj_close as close FROM stock.prices_daily WHERE symbol IN (" + str(curr_syms)[1:-1] + ") AND date >= '" + self.start_date + "' ORDER BY symbol, date"
             with self._engine.connect() as conn: df_all = pd.read_sql(sql, conn)
             prices_dict = {s: (df_g["close"].values.astype(np.float64).tolist(), df_g["date"].values.tolist()) for s, df_g in df_all.groupby("symbol") if len(df_g) >= 300}
@@ -248,7 +268,7 @@ class MotifEngine:
         try:
             with raw_conn.cursor() as cur:
                 temp = f"temp_{table_name}_{int(time.time())}"; cur.execute(f"CREATE TEMP TABLE {temp} (LIKE {table_name} INCLUDING ALL)"); output = io.StringIO(); df.to_csv(output, sep="\t", header=False, index=False); output.seek(0)
-                cur.copy_expert(f"COPY {temp} FROM STDIN WITH (FORMAT CSV, DELIMITER '\t', NULL '')", output)
+                cur.copy_expert(f"COPY {temp} FROM STDIN WITH (FORMAT CSV, DELIMITER \"\t\", NULL \"\")", output)
                 cur.execute(f"INSERT INTO {table_name} SELECT * FROM {temp} ON CONFLICT DO NOTHING")
             raw_conn.commit()
         finally: raw_conn.close()
