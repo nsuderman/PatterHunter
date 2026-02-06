@@ -703,7 +703,7 @@ class MotifEngine:
                 today = pd.Timestamp(process_date) if process_date else pd.Timestamp(dt.now().date())
                 df["is_live_a"] = (today - df["end_date_a"]).dt.days <= current_window
                 df["is_live_b"] = (today - df["end_date_b"]).dt.days <= current_window
-                mask_save = (df["future_30d_gain_a"] >= self.break_out_gains) & (df["future_30d_gain_b"] >= self.break_out_gains)
+                mask_save = ((df["future_30d_gain_a"] >= self.break_out_gains) | (df["future_30d_gain_a"] == 0.0)) & ((df["future_30d_gain_b"] >= self.break_out_gains) | (df["future_30d_gain_b"] == 0.0))
             df_save = df[mask_save].copy()
             df_save["discovered_at"] = dt.now(pytz.timezone("US/Central")).strftime("%Y-%m-%d %H:%M:%S")
             df_save.rename(columns={"window_a": "window_a_days", "window_b": "window_b_days"}, inplace=True)
