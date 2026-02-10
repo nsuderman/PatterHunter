@@ -240,7 +240,7 @@ def compute_batch_matches_radius(
     cand_indices_start,
     query_meta_tensor=None,
     cand_meta_tensor=None,
-    chunk_size=2048, # Reduced from 4096
+    chunk_size=16384, # Increased from 2048 to saturate GPU
     threshold=0.45,
 ):
     """
@@ -627,15 +627,20 @@ class MotifEngine:
             if self.validate_mode:
                 print(f"\n>>> PROCESSING MARKET CHUNK {batch_idx+1}/{len(symbol_batches)} ({len(current_symbols)} stocks)")
             
-            # 2a. Fetch Prices for this batch
+            # 2a. BULK Fetch Prices for this batch (One query instead of 600)
             prices_dict = {}
-            for sym in current_symbols:
-                try:
-                    sql = f"SELECT date, adj_close as close FROM stock.prices_daily WHERE symbol = '{sym}' AND date >= '{self.start_date}' ORDER BY date"
-                    with engine.connect() as conn:
-                        df = pd.read_sql(sql, conn)
-                        if len(df) >= 300: prices_dict[sym] = (df["close"].values.astype(np.float64).tolist(), df["date"].values.tolist())
-                except Exception: pass
+            try:
+                sym_list = "', '".join(current_symbols)
+                sql = f"SELECT symbol, date, adj_close as close FROM stock.prices_daily WHERE symbol IN ('{sym_list}') AND date >= '{self.start_date}' ORDER BY symbol, date"
+                with engine.connect() as conn:
+                    df_chunk = pd.read_sql(sql, conn)
+                    for sym, df_sym in df_chunk.groupby("symbol"):
+                        if len(df_sym) >= 300:
+                            prices_dict[sym] = (df_sym["close"].values.astype(np.float64).tolist(), df_sym["date"].values.tolist())
+                del df_chunk
+            except Exception as e:
+                logger.error(f"Bulk fetch error: {e}")
+            
             if not prices_dict: continue
 
             def stream_local(p_dict):
@@ -650,16 +655,18 @@ class MotifEngine:
                 for s in stock_subs: sub_cache[(s["symbol"], s["start_idx"], s["m"])] = s.get("future_30d_gain")
                 meta_list.extend([(s["symbol"], s["m"], s["start_idx"], s.get("start_date"), s.get("end_date")) for s in stock_subs])
                 data_list.append(np.stack([s["data"] for s in stock_subs]))
+            
             if not data_list: continue
             data_numpy = np.concatenate(data_list)
             dataset = AllSubsequencesDataset(data_np=data_numpy, meta_list=meta_list)
             meta_tensor_numpy = dataset.meta_tensor.numpy()
             
             if self.validate_mode:
-                queries_source, queries_meta, search_batch_size = query_numpy, query_meta_numpy, 500
+                # GPU Optimization: Increased batch size from 500 to 10,000 
+                # to saturate Tensor Cores on 8GB+ GPUs
+                queries_source, queries_meta, search_batch_size = query_numpy, query_meta_numpy, 10000
             else:
                 queries_source, queries_meta = data_numpy, meta_tensor_numpy
-                # Conservative fixed batch size for discovery to prevent (B * chunk_size) OOM
                 search_batch_size = 5000 
 
             def flush_local(results_list):
