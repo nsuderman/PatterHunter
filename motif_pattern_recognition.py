@@ -267,7 +267,9 @@ def compute_batch_matches_radius(
 
         with autocast(device_type="cuda"):
             dots = torch.matmul(query_batch, cand_chunk.T)
-            dists = torch.sqrt(2.0 * torch.clamp(1.0 - dots / L, min=0.0))
+            # Use in-place operations where possible to save VRAM
+            dists = torch.sqrt(torch.clamp(2.0 * (1.0 - dots / L), min=0.0))
+            del dots # Immediately free matrix multiplication results
 
         dists = dists.to(torch.float32)
 
@@ -278,14 +280,16 @@ def compute_batch_matches_radius(
         
         # Self-match mask
         dists[query_indices.unsqueeze(1) == c_idx] = float("inf")
+        del c_idx
 
         if q_sym is not None and cand_meta_tensor is not None:
             c_chunk_meta = cand_meta_tensor[i : i + cand_chunk.shape[0]]
             c_sym = c_chunk_meta[:, 0].unsqueeze(0)
             c_start = c_chunk_meta[:, 2].unsqueeze(0)
 
-            # Combined mask to save VRAM
+            # Combined mask to save VRAM - avoid intermediate large boolean tensors
             dists[(q_sym == c_sym) & (torch.abs(q_start - c_start) < (q_len // 2))] = float("inf")
+            del c_sym, c_start, c_chunk_meta
 
         valid_mask = dists < threshold
         matches_indices = valid_mask.nonzero()
@@ -293,12 +297,12 @@ def compute_batch_matches_radius(
         if matches_indices.shape[0] > 0:
             q_local = matches_indices[:, 0]
             c_local = matches_indices[:, 1]
-            batch_dists = dists[q_local, c_local]
-            q_global = query_indices[q_local]
-            c_global = cand_indices_start + i + c_local
-            all_q_indices.append(q_global)
-            all_m_indices.append(c_global)
-            all_dists.append(batch_dists)
+            all_q_indices.append(query_indices[q_local].cpu())
+            all_m_indices.append((cand_indices_start + i + c_local).cpu())
+            all_dists.append(dists[q_local, c_local].cpu())
+            del q_local, c_local
+
+        del dists, valid_mask, matches_indices, cand_chunk
 
     if not all_q_indices:
         return (
@@ -307,11 +311,12 @@ def compute_batch_matches_radius(
             torch.tensor([], device=device, dtype=torch.float32),
         )
 
-    return (
-        torch.cat(all_q_indices),
-        torch.cat(all_m_indices),
-        torch.cat(all_dists),
-    )
+    # Return as CPU tensors to ensure VRAM is cleared
+    res_q = torch.cat(all_q_indices)
+    res_m = torch.cat(all_m_indices)
+    res_d = torch.cat(all_dists)
+    
+    return res_q, res_m, res_d
 
 
 def process_batch_gpu(
@@ -330,12 +335,53 @@ def process_batch_gpu(
     device = "cuda" if torch.cuda.is_available() else "cpu"
     
     # Force clear before starting
+    torch.cuda.synchronize()
     torch.cuda.empty_cache()
     gc.collect()
 
     queries = torch.tensor(query_batch_cpu, device=device)
     q_indices = torch.tensor(query_indices, device=device)
     q_meta = torch.tensor(query_meta_tensor, device=device)
+
+    candidate_data_cpu = torch.from_numpy(candidate_data_cpu) if isinstance(candidate_data_cpu, np.ndarray) else candidate_data_cpu
+    candidate_meta_tensor = torch.from_numpy(candidate_meta_tensor) if isinstance(candidate_meta_tensor, np.ndarray) else candidate_meta_tensor
+
+    all_q_out, all_m_out, all_d_out = [], [], []
+    total_candidates = candidate_data_cpu.shape[0]
+
+    for start_cand in range(0, total_candidates, max_cand_vram_chunk):
+        end_cand = min(start_cand + max_cand_vram_chunk, total_candidates)
+        cand_chunk = candidate_data_cpu[start_cand:end_cand].to(device)
+        cand_meta_chunk = candidate_meta_tensor[start_cand:end_cand].to(device)
+
+        q_chunk_indices, m_chunk_indices, dists_chunk = compute_batch_matches_radius(
+            queries, cand_chunk, q_indices, start_cand, # Global start index for this chunk
+            query_meta_tensor=q_meta, cand_meta_tensor=cand_meta_chunk,
+            chunk_size=4096, # Internal inner-chunk batching
+            threshold=distance_threshold,
+        )
+
+        if len(q_chunk_indices) > 0:
+            # Indices are already on CPU from compute_batch_matches_radius
+            all_q_out.append(q_chunk_indices)
+            all_m_out.append(m_chunk_indices)
+            all_d_out.append(dists_chunk)
+
+        del cand_chunk
+        del cand_meta_chunk
+        torch.cuda.synchronize()
+        torch.cuda.empty_cache()
+
+    # Clear primary tensors
+    del queries, q_indices, q_meta
+    torch.cuda.synchronize()
+    torch.cuda.empty_cache()
+    gc.collect()
+
+    if not all_q_out:
+        return [], [], []
+
+    return torch.cat(all_q_out).numpy(), torch.cat(all_m_out).numpy(), torch.cat(all_d_out).numpy()
 
     candidate_data_cpu = torch.from_numpy(candidate_data_cpu) if isinstance(candidate_data_cpu, np.ndarray) else candidate_data_cpu
     candidate_meta_tensor = torch.from_numpy(candidate_meta_tensor) if isinstance(candidate_meta_tensor, np.ndarray) else candidate_meta_tensor
@@ -431,7 +477,7 @@ class MotifEngine:
         lookback: int = 20,
         min_match_count: int = 4,
         distance_threshold: float = 0.32,
-        validate_mode: bool = False,
+        validate_mode: bool = True,
         dev_mode: bool = False,
     ):
         self.start_date = start_date
@@ -762,7 +808,8 @@ if __name__ == "__main__":
     parser.add_argument("--min_match_count", type=int, default=4)
     parser.add_argument("--distance_threshold", type=float, default=0.32)
     parser.add_argument("--include_banner", action="store_true", dest="include_banner", default=True)
-    parser.add_argument("--validate", action="store_true", default=False)
+    parser.add_argument("--validate", action="store_true", default=True)
+    parser.add_argument("--no-validate", action="store_false", dest="validate")
     parser.add_argument("--dev", action="store_true", default=False)
 
     args = parser.parse_args()
