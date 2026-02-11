@@ -8,7 +8,7 @@ This is a production-grade, GPU-accelerated motif discovery system for stock mar
 The system operates in a multi-stage pipeline designed for both historical discovery and live signal generation:
 
 ### 1. Data Acquisition & Preparation
-- **Symbol Selection**: Filters for symbols with Market Cap > $500M to ensure liquidity and avoid penny stock noise.
+- **Symbol Selection**: Filters for symbols with Market Cap > $400M to ensure liquidity and avoid penny stock noise.
 - **Price Loading**: Fetches daily adjusted close prices for the last 15+ years.
 - **Log-Scale Transformation**: All prices are converted to natural log values to focus on percentage moves rather than absolute dollar changes.
 
