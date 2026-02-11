@@ -571,7 +571,7 @@ class MotifEngine:
         print("Database ready.")
 
     def get_large_cap_symbols(self):
-        query = f"SELECT symbol, market_cap FROM stock.symbols_info WHERE market_cap > 400000000 AND quote_type = 'EQUITY' ORDER BY market_cap DESC LIMIT {self.stock_limit}"
+        query = f"SELECT symbol, market_cap FROM stock.symbols_info WHERE market_cap > 300000000 AND quote_type = 'EQUITY' ORDER BY market_cap DESC LIMIT {self.stock_limit}"
         try:
             with self._engine.connect() as conn:
                 df = pd.read_sql(query, conn)
