@@ -3,7 +3,11 @@
 
 # Load environment variables
 if [ -f ".env" ]; then
-    export $(grep -v '^#' .env | xargs)
+    # Robustly load .env values.
+    # - Ignore full-line comments
+    # - Strip inline comments (e.g. DB_HOST=example.com # 1.2.3.4)
+    # - Skip blank lines
+    export $(grep -vE '^\s*#' .env | sed -E 's/\s+#.*$//' | sed -E '/^\s*$/d' | xargs)
 else
     echo "Error: .env file not found"
     exit 1
