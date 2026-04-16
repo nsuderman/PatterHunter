@@ -627,10 +627,17 @@ class MotifEngine:
                     return results
 
             if self.validate_mode:
+                # PHASE 2 — BACKWARD-ONLY MATCHING (no look-ahead bias)
+                # For each query pattern (symbol_a), we only match against
+                # historical patterns (symbol_b) that COMPLETED BEFORE the
+                # query pattern started. This mirrors real-time trading: you
+                # can only reference patterns you've already observed. The
+                # temporal filter is enforced in the GPU match loop via:
+                #   end_date_b < start_date_a
                 print(
                     "\n"
                     + "═" * 80
-                    + "\n PHASE 2: VALIDATION (Calculating True Win Rate)\n"
+                    + "\n PHASE 2: VALIDATION (Calculating True Win Rate — Backward-Only Matching)\n"
                     + "═" * 80
                     + "\n"
                 )
@@ -844,13 +851,8 @@ class MotifEngine:
                 df = pd.DataFrame(results_list)
                 if "distance" in df.columns:
                     df.rename(columns={"distance": "dtw_distance"}, inplace=True)
-                mask = (
-                    pd.Series(True, index=df.index)
-                    if self.validate_mode
-                    else (df["future_30d_gain_a"] >= self.break_out_gains)
-                    & (df["future_30d_gain_b"] >= self.break_out_gains)
-                )
-                df_save = df[mask].copy()
+                # Save ALL matches — no future gain filtering (removes look-ahead bias)
+                df_save = df.copy()
                 if df_save.empty:
                     return
                 df_save = df_save[
@@ -928,6 +930,17 @@ class MotifEngine:
                             ),
                             dataset.meta[m_idx],
                         )
+                        # BACKTEST INTEGRITY: Enforce temporal ordering so matches
+                        # only reference patterns that have already fully played out.
+                        # In real-time trading, when you observe query pattern A, you
+                        # can only compare it against historical patterns (B) that
+                        # completed before A began. Allowing future matches would be
+                        # look-ahead bias — inflating win rates with trades you could
+                        # never have taken.
+                        #   mm[4] = end_date_b   (when the match pattern completed)
+                        #   qm[3] = start_date_a (when the query pattern began)
+                        if self.validate_mode and str(mm[4]) >= str(qm[3]):
+                            continue
                         res = {
                             "distance": d,
                             "query_meta": qm,
@@ -1039,20 +1052,8 @@ class MotifEngine:
                 pd.to_datetime(df["end_date_a"]),
                 pd.to_datetime(df["end_date_b"]),
             )
-            if self.validate_mode:
-                mask_save = pd.Series(True, index=df.index)
-            else:
-                today = (
-                    pd.Timestamp(process_date)
-                    if process_date
-                    else pd.Timestamp(dt.now().date())
-                )
-                df["is_live_a"] = (today - df["end_date_a"]).dt.days <= current_window
-                df["is_live_b"] = (today - df["end_date_b"]).dt.days <= current_window
-                mask_save = (df["future_30d_gain_a"] >= self.break_out_gains) & (
-                    df["future_30d_gain_b"] >= self.break_out_gains
-                )
-            df_save = df[mask_save].copy()
+            # Save ALL matches — no future gain filtering (removes look-ahead bias)
+            df_save = df.copy()
             df_save["discovered_at"] = dt.now(pytz.timezone("US/Central")).strftime(
                 "%Y-%m-%d %H:%M:%S"
             )
@@ -1089,16 +1090,23 @@ class MotifEngine:
             + "═" * 80
         )
         report_query = f"""
-            SELECT symbol_a as symbol, start_date_a as date, window_a_days as window, count(*) as match_count, avg(future_30d_gain_b) * 100 as avg_return_pct,
-            (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) * 100 as win_rate_pct
-            FROM explosive_motifs GROUP BY 1, 2, 3 HAVING avg(future_30d_gain_b) > 0.05 AND (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float / count(*)) > 0.5
+            SELECT symbol_a as symbol, start_date_a as date, window_a_days as window,
+                count(*) as total_matches,
+                count(CASE WHEN future_30d_gain_b != 0 THEN 1 END) as known_outcomes,
+                avg(future_30d_gain_b) * 100 as avg_return_pct,
+                (count(CASE WHEN future_30d_gain_b >= {self.break_out_gains} THEN 1 END)::float
+                 / NULLIF(count(CASE WHEN future_30d_gain_b != 0 THEN 1 END), 0)) * 100 as win_rate_pct
+            FROM explosive_motifs
+            WHERE future_30d_gain_b != 0
+            GROUP BY 1, 2, 3
+            HAVING count(CASE WHEN future_30d_gain_b != 0 THEN 1 END) >= 3
             ORDER BY win_rate_pct DESC, avg_return_pct DESC LIMIT 50;
         """
         try:
             df_qual = pd.read_sql(report_query, self._engine)
             for _, row in df_qual.iterrows():
                 print(
-                    f"   {row.symbol:8} ({row.date}) | Window: {row.window:3}d | Matches: {int(row.match_count):3} | Win Rate: {row.win_rate_pct:5.1f}% | Avg Return: +{row.avg_return_pct:5.1f}%"
+                    f"   {row.symbol:8} ({row.date}) | Window: {row.window:3}d | Matches: {int(row.known_outcomes):3} | Win Rate: {row.win_rate_pct:5.1f}% | Avg Return: +{row.avg_return_pct:5.1f}%"
                 )
             if df_qual.empty:
                 print("   No qualified motifs found.")
