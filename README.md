@@ -1,5 +1,22 @@
 # Elite Quant Motif Discovery System
 
+[![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB.svg)](requirements.txt)
+[![GPU](https://img.shields.io/badge/Compute-PyTorch%20CUDA%20STOMP-ee4c2c.svg)](motif_pattern_recognition.py)
+[![Queue](https://img.shields.io/badge/Tracker-Redis%20Job%20Queue-dc382d.svg)](utilities/redis_job_tracker.py)
+
+![PatterHunter Banner](assets/banner.jpg)
+
+## Pipeline Architecture
+
+```mermaid
+flowchart LR
+  P["15+ Yr Price History (MCap > $300M)"] --> N["Log-Scale + Sliding Window (30–90d)"]
+  N --> D["Detrend & Z-Normalize"]
+  D --> G["PyTorch CUDA STOMP Matrix Profile"]
+  G --> F["Forward-Return Filter (+35% to +300% / 30d)"]
+  F --> R["Live Signal & Redis Job Tracker"]
+```
+
 ## Overview
 This is a production-grade, GPU-accelerated motif discovery system for stock market data, optimized for discovering profitable "explosive upward moves" across thousands of stocks. It uses advanced pre-filtering to focus only on subsequences that lead to significant gains (+35% to +300%) in the next 30 days, reducing data by 95%+ while ensuring all discovered motifs have proven predictive power.
 
@@ -78,5 +95,4 @@ python motif_pattern_recognition.py --process_date 2024-01-01
 On 2,500+ stocks: 1.2M filtered subs, 10k+ motifs, top gains +193% (e.g., ASTS↔INSM).
 
 This system delivers quant-grade motif discovery for real trading signals! 🚀
-
 
