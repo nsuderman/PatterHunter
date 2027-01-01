@@ -8,14 +8,7 @@
 
 ## Pipeline Architecture
 
-```mermaid
-flowchart LR
-  P["15+ Yr Price History (MCap > $300M)"] --> N["Log-Scale + Sliding Window (30–90d)"]
-  N --> D["Detrend & Z-Normalize"]
-  D --> G["PyTorch CUDA STOMP Matrix Profile"]
-  G --> F["Forward-Return Filter (+35% to +300% / 30d)"]
-  F --> R["Live Signal & Redis Job Tracker"]
-```
+![Architecture Diagram](assets/architecture.png)
 
 ## Overview
 This is a production-grade, GPU-accelerated motif discovery system for stock market data, optimized for discovering profitable "explosive upward moves" across thousands of stocks. It uses advanced pre-filtering to focus only on subsequences that lead to significant gains (+35% to +300%) in the next 30 days, reducing data by 95%+ while ensuring all discovered motifs have proven predictive power.
